@@ -1,0 +1,18 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local databases & test artifacts
+*.db
+*.db-shm
+*.db-wal
+apiserver.local.config/
+
+# IDE & OS files
+.DS_Store
+.idea/
+.vscode/
+.scratch/
