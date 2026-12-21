@@ -1,4 +1,7 @@
-SELECT (SELECT max(id) FROM placeholder) AS max_id,
+SELECT GREATEST(COALESCE((SELECT max(id) FROM placeholder), 0),
+                COALESCE((SELECT c.id
+                          FROM compaction AS c
+                          WHERE c.name = 'placeholder'), 0)) AS max_id,
        coalesce((SELECT c.id
                  FROM compaction AS c
                  WHERE c.name = 'placeholder'), 0) as compaction_id,
@@ -18,8 +21,8 @@ FROM (SELECT id,
              created,
              deleted,
              value, field_names
-             row_number() OVER (PARTITION BY name, namespace
-                 ORDER BY ID DESC) AS rn
+             row_number() OVER (PARTITION BY namespace, name
+                 ORDER BY id DESC) AS rn
       FROM placeholder
       WHERE (namespace = $1 OR $1 IS NULL)
         AND (name = $2 OR $2 IS NULL)

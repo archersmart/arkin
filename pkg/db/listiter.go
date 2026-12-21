@@ -11,6 +11,26 @@ import (
 	"k8s.io/apiserver/pkg/storage"
 )
 
+const (
+	minAdaptiveChunk int64 = 32
+	maxAdaptiveChunk int64 = 1000
+)
+
+func nextChunkLimit(current, requested int64) int64 {
+	next := current * 2
+	if next < minAdaptiveChunk {
+		next = minAdaptiveChunk
+	}
+	maxChunk := maxAdaptiveChunk
+	if requested > maxChunk {
+		maxChunk = requested
+	}
+	if next > maxChunk {
+		next = maxChunk
+	}
+	return next
+}
+
 func newLister(ctx context.Context, db *db, namespace string, opts storage.ListOptions, after bool) (string, iter.Seq2[record, error], error) {
 	var (
 		rev, cont int64
@@ -39,7 +59,8 @@ func newLister(ctx context.Context, db *db, namespace string, opts storage.ListO
 		}
 	}
 
-	listMeta, records, err := db.list(ctx, getNamespace(namespace), getName(opts), rev, after, cont, opts.Predicate.Limit, opts.Predicate.Field)
+	chunkLimit := opts.Predicate.Limit
+	listMeta, records, err := db.list(ctx, getNamespace(namespace), getName(opts), rev, after, cont, chunkLimit, opts.Predicate.Field)
 	if err != nil {
 		return "", nil, err
 	}
@@ -59,14 +80,18 @@ func newLister(ctx context.Context, db *db, namespace string, opts storage.ListO
 				return
 			}
 
-			if len(records) <= int(opts.Predicate.Limit) {
-				// When we fetch we always get one more record than the limit. So if we have more records than the limit
-				// we know there could be more records to fetch. So if it's <= limit we know there's no more records to fetch.
+			if len(records) <= int(chunkLimit) {
+				// When we fetch we always get one more record than the chunk limit. So if we have more records than
+				// the chunk limit we know there could be more records to fetch. If <= chunkLimit we reached the end.
 				return
 			}
 
+			// Grow chunk size exponentially when predicate filtering exhausts a chunk
+			// so selective LabelSelectors with small Limit do not cause N+1 tiny queries.
+			chunkLimit = nextChunkLimit(chunkLimit, opts.Predicate.Limit)
+
 			// Continue to paginate records
-			_, records, err = db.list(ctx, getNamespace(namespace), getName(opts), rev, false, records[len(records)-1].id, opts.Predicate.Limit, opts.Predicate.Field)
+			_, records, err = db.list(ctx, getNamespace(namespace), getName(opts), rev, false, records[len(records)-1].id, chunkLimit, opts.Predicate.Field)
 			if err != nil {
 				yield(record{}, err)
 				return
@@ -88,7 +113,7 @@ func getName(opts storage.ListOptions) *string {
 	}
 
 	for _, req := range opts.Predicate.Field.Requirements() {
-		if req.Field == "metadata.name" && req.Operator == selection.Equals && req.Value != "" {
+		if req.Field == "metadata.name" && (req.Operator == selection.Equals || req.Operator == selection.DoubleEquals) && req.Value != "" {
 			return &req.Value
 		}
 	}

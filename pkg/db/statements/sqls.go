@@ -17,6 +17,27 @@ const NotifyChannel = "kinm"
 
 func (s *Statements) CreateSQL() string { return s.statements["migrate.sql"] }
 
+func (s *Statements) CreateCompactionSQL() string { return s.statements["compaction.sql"] }
+
+// CreateCompactionTableSQL returns the dialect-appropriate DDL for the shared compaction table.
+func CreateCompactionTableSQL(postgres bool) string {
+	sqlBytes, err := fs.ReadFile("compaction.sql")
+	if err != nil {
+		panic("failed to read compaction.sql: " + err.Error())
+	}
+	sql := string(sqlBytes)
+	if !postgres {
+		sql = strings.ReplaceAll(sql, "BIGINT", "INTEGER")
+	}
+	return strings.TrimSpace(sql)
+}
+
+func (s *Statements) CreateCompositeIndexSQL() string { return s.statements["compositeindex.sql"] }
+
+func (s *Statements) GetSQL() string { return s.statements["get.sql"] }
+
+func (s *Statements) GetByNameSQL() string { return s.statements["getbyname.sql"] }
+
 func (s *Statements) CheckColumnSQL(name string) string {
 	name = strings.ReplaceAll(name, ".", "_")
 	return strings.Replace(

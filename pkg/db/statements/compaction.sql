@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS compaction
+(
+    name VARCHAR(255) NOT NULL UNIQUE,
+    id   BIGINT
+);

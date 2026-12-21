@@ -77,6 +77,13 @@ func (l *Logger) Error(ctx context.Context, s string, args ...any) {
 func (l *Logger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
 	l.complete()
 	elapsed := time.Since(begin)
+
+	isErr := err != nil && !(l.ignoreRecordNotFoundError && errors.Is(err, gorm.ErrRecordNotFound))
+	isSlow := l.slowThreshold != 0 && elapsed > l.slowThreshold
+	if !isErr && !isSlow && !l.logger.IsLevelEnabled(logrus.TraceLevel) {
+		return
+	}
+
 	sql, affected := fc()
 
 	log := l.logger.WithContext(ctx).WithFields(logrus.Fields{
@@ -90,12 +97,12 @@ func (l *Logger) Trace(ctx context.Context, begin time.Time, fc func() (string, 
 		log = log.WithField("sql", sql)
 	}
 
-	if err != nil && !(l.ignoreRecordNotFoundError && errors.Is(err, gorm.ErrRecordNotFound)) {
+	if isErr {
 		log.WithError(err).Error("sql query error")
 		return
 	}
 
-	if l.slowThreshold != 0 && elapsed > l.slowThreshold {
+	if isSlow {
 		log.Info("sql query slow")
 		return
 	}
