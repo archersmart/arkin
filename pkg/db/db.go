@@ -10,11 +10,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/archersmart/arkin/pkg/db/errors"
 	"github.com/archersmart/arkin/pkg/db/statements"
 	kotel "github.com/archersmart/arkin/pkg/otel"
 	"github.com/jackc/pgx/v5/pgconn"
+	"go.opentelemetry.io/otel/trace"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -59,85 +61,113 @@ func (c *stmtCache) closeAll() {
 }
 
 type db struct {
-	sqlDB *sql.DB
-	stmt  *statements.Statements
-	gvk   schema.GroupVersionKind
+	sqlDB     *sql.DB
+	readSQLDB *sql.DB
+	stmt      *statements.Statements
+	gvk       schema.GroupVersionKind
 	// notify announces every write on the shared LISTEN/NOTIFY channel. Off unless
 	// New was given a Listener, since otherwise nothing is listening.
 	notify            bool
+	originID          string
 	clusterScoped     bool
 	compactionReady   bool
 	extraFieldNames   map[string]int
 	extraFieldColumns map[string]string
 
-	stmts *stmtCache
+	stmts     *stmtCache
+	readStmts *stmtCache
+}
+
+func (d *db) readerDB() *sql.DB {
+	if d.readSQLDB != nil {
+		return d.readSQLDB
+	}
+	return d.sqlDB
+}
+
+func (d *db) readerStmts() *stmtCache {
+	if d.readSQLDB != nil && d.readSQLDB != d.sqlDB {
+		return d.readStmts
+	}
+	return d.stmts
 }
 
 func (d *db) Close() {
 	d.closeStmts()
-	_ = d.sqlDB.Close()
 }
 
 func (d *db) closeStmts() {
 	d.stmts.closeAll()
+	if d.readStmts != nil && d.readStmts != d.stmts {
+		d.readStmts.closeAll()
+	}
 }
 
 func (d *db) getCachedStmt(query string) *sql.Stmt {
 	return d.stmts.get(query)
 }
 
-// prepareStmt returns a cached prepared statement for query, preparing it if not
-// yet cached. It never calls sqlDB.PrepareContext when ctx already holds a
-// transaction, avoiding deadlocks on single-connection SQLite pools.
+// prepareStmt returns a cached prepared statement on the writer pool.
+// It never calls PrepareContext when ctx already holds a transaction, avoiding
+// deadlocks on single-connection SQLite pools.
 func (d *db) prepareStmt(ctx context.Context, query string) (*sql.Stmt, error) {
-	if query == "" || d.stmts == nil {
+	return d.prepareStmtOn(ctx, d.sqlDB, d.stmts, query)
+}
+
+// prepareReadStmt returns a cached prepared statement on the reader pool.
+func (d *db) prepareReadStmt(ctx context.Context, query string) (*sql.Stmt, error) {
+	return d.prepareStmtOn(ctx, d.readerDB(), d.readerStmts(), query)
+}
+
+func (d *db) prepareStmtOn(ctx context.Context, targetDB *sql.DB, cache *stmtCache, query string) (*sql.Stmt, error) {
+	if query == "" || cache == nil {
 		return nil, nil
 	}
-	if _, inTx := ctx.Value(txKey{}).(*sql.Tx); inTx {
-		return d.stmts.get(query), nil
+	if _, inTx := ctx.Value(txKey{}).(txContext); inTx {
+		return cache.get(query), nil
 	}
 
-	d.stmts.mu.RLock()
-	if st, ok := d.stmts.stmts[query]; ok {
-		d.stmts.mu.RUnlock()
+	cache.mu.RLock()
+	if st, ok := cache.stmts[query]; ok {
+		cache.mu.RUnlock()
 		return st, nil
 	}
-	full := len(d.stmts.stmts) >= maxCachedStmts
-	d.stmts.mu.RUnlock()
+	full := len(cache.stmts) >= maxCachedStmts
+	cache.mu.RUnlock()
 	if full {
 		return nil, nil
 	}
 
-	st, err := d.sqlDB.PrepareContext(ctx, query)
+	st, err := targetDB.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 
-	d.stmts.mu.Lock()
-	if d.stmts.stmts == nil {
-		d.stmts.stmts = make(map[string]*sql.Stmt, 16)
+	cache.mu.Lock()
+	if cache.stmts == nil {
+		cache.stmts = make(map[string]*sql.Stmt, 16)
 	}
-	if existing, ok := d.stmts.stmts[query]; ok {
-		d.stmts.mu.Unlock()
+	if existing, ok := cache.stmts[query]; ok {
+		cache.mu.Unlock()
 		_ = st.Close()
 		return existing, nil
 	}
-	if len(d.stmts.stmts) >= maxCachedStmts {
-		d.stmts.mu.Unlock()
+	if len(cache.stmts) >= maxCachedStmts {
+		cache.mu.Unlock()
 		_ = st.Close()
 		return nil, nil
 	}
-	d.stmts.stmts[query] = st
-	d.stmts.mu.Unlock()
+	cache.stmts[query] = st
+	cache.mu.Unlock()
 	return st, nil
 }
 
 func (d *db) queryPrepared(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if tx, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
-		if st := d.getCachedStmt(query); st != nil {
-			return tx.StmtContext(ctx, st).QueryContext(ctx, args...)
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		if st := tc.cache.get(query); st != nil {
+			return tc.tx.StmtContext(ctx, st).QueryContext(ctx, args...)
 		}
-		return tx.QueryContext(ctx, query, args...)
+		return tc.tx.QueryContext(ctx, query, args...)
 	}
 	st, err := d.prepareStmt(ctx, query)
 	if err != nil {
@@ -149,12 +179,29 @@ func (d *db) queryPrepared(ctx context.Context, query string, args ...any) (*sql
 	return d.sqlDB.QueryContext(ctx, query, args...)
 }
 
-func (d *db) queryRowPrepared(ctx context.Context, query string, args ...any) (*sql.Row, error) {
-	if tx, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
-		if st := d.getCachedStmt(query); st != nil {
-			return tx.StmtContext(ctx, st).QueryRowContext(ctx, args...), nil
+func (d *db) queryPreparedRead(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		if st := tc.cache.get(query); st != nil {
+			return tc.tx.StmtContext(ctx, st).QueryContext(ctx, args...)
 		}
-		return tx.QueryRowContext(ctx, query, args...), nil
+		return tc.tx.QueryContext(ctx, query, args...)
+	}
+	st, err := d.prepareReadStmt(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil {
+		return st.QueryContext(ctx, args...)
+	}
+	return d.readerDB().QueryContext(ctx, query, args...)
+}
+
+func (d *db) queryRowPrepared(ctx context.Context, query string, args ...any) (*sql.Row, error) {
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		if st := tc.cache.get(query); st != nil {
+			return tc.tx.StmtContext(ctx, st).QueryRowContext(ctx, args...), nil
+		}
+		return tc.tx.QueryRowContext(ctx, query, args...), nil
 	}
 	st, err := d.prepareStmt(ctx, query)
 	if err != nil {
@@ -166,15 +213,32 @@ func (d *db) queryRowPrepared(ctx context.Context, query string, args ...any) (*
 	return d.sqlDB.QueryRowContext(ctx, query, args...), nil
 }
 
+func (d *db) queryRowPreparedRead(ctx context.Context, query string, args ...any) (*sql.Row, error) {
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		if st := tc.cache.get(query); st != nil {
+			return tc.tx.StmtContext(ctx, st).QueryRowContext(ctx, args...), nil
+		}
+		return tc.tx.QueryRowContext(ctx, query, args...), nil
+	}
+	st, err := d.prepareReadStmt(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil {
+		return st.QueryRowContext(ctx, args...), nil
+	}
+	return d.readerDB().QueryRowContext(ctx, query, args...), nil
+}
+
 func (d *db) execPrepared(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if query == "" {
 		return nil, nil
 	}
-	if tx, ok := ctx.Value(txKey{}).(*sql.Tx); ok {
-		if st := d.getCachedStmt(query); st != nil {
-			return tx.StmtContext(ctx, st).ExecContext(ctx, args...)
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		if st := tc.cache.get(query); st != nil {
+			return tc.tx.StmtContext(ctx, st).ExecContext(ctx, args...)
 		}
-		return tx.ExecContext(ctx, query, args...)
+		return tc.tx.ExecContext(ctx, query, args...)
 	}
 	st, err := d.prepareStmt(ctx, query)
 	if err != nil {
@@ -189,6 +253,9 @@ func (d *db) execPrepared(ctx context.Context, query string, args ...any) (sql.R
 func (d *db) migrate(ctx context.Context, extraColumnNames, indexFields []string) error {
 	if d.stmts == nil {
 		d.stmts = newStmtCache()
+	}
+	if d.readSQLDB != nil && d.readSQLDB != d.sqlDB && d.readStmts == nil {
+		d.readStmts = newStmtCache()
 	}
 	d.extraFieldNames = make(map[string]int, len(extraColumnNames))
 	d.extraFieldColumns = make(map[string]string, len(extraColumnNames))
@@ -477,29 +544,31 @@ func (d *db) migratePostgres(ctx context.Context, extraColumnNames, indexFields 
 
 type txKey struct{}
 
+type txContext struct {
+	tx    *sql.Tx
+	cache *stmtCache
+}
+
 func (d *db) execContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	if query == "" {
 		return nil, nil
 	}
-	tx, ok := ctx.Value(txKey{}).(*sql.Tx)
-	if ok {
-		return tx.ExecContext(ctx, query, args...)
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		return tc.tx.ExecContext(ctx, query, args...)
 	}
 	return d.sqlDB.ExecContext(ctx, query, args...)
 }
 
 func (d *db) queryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	tx, ok := ctx.Value(txKey{}).(*sql.Tx)
-	if ok {
-		return tx.QueryContext(ctx, query, args...)
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		return tc.tx.QueryContext(ctx, query, args...)
 	}
 	return d.sqlDB.QueryContext(ctx, query, args...)
 }
 
 func (d *db) queryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	tx, ok := ctx.Value(txKey{}).(*sql.Tx)
-	if ok {
-		return tx.QueryRowContext(ctx, query, args...)
+	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
+		return tc.tx.QueryRowContext(ctx, query, args...)
 	}
 	return d.sqlDB.QueryRowContext(ctx, query, args...)
 }
@@ -520,20 +589,28 @@ func (n noopTx) Commit() error {
 }
 
 func (d *db) beginTx(ctx context.Context, options *sql.TxOptions) (context.Context, tx, error) {
-	_, ok := ctx.Value(txKey{}).(*sql.Tx)
+	return d.beginTxOn(ctx, d.sqlDB, d.stmts, options)
+}
+
+func (d *db) beginReadTx(ctx context.Context, options *sql.TxOptions) (context.Context, tx, error) {
+	return d.beginTxOn(ctx, d.readerDB(), d.readerStmts(), options)
+}
+
+func (d *db) beginTxOn(ctx context.Context, targetDB *sql.DB, cache *stmtCache, options *sql.TxOptions) (context.Context, tx, error) {
+	_, ok := ctx.Value(txKey{}).(txContext)
 	if ok {
 		// don't actually nest transactions
 		return ctx, noopTx{}, nil
 	}
-	tx, err := d.sqlDB.BeginTx(ctx, options)
+	tx, err := targetDB.BeginTx(ctx, options)
 	if err != nil {
 		return ctx, nil, err
 	}
-	return context.WithValue(ctx, txKey{}, tx), tx, nil
+	return context.WithValue(ctx, txKey{}, txContext{tx: tx, cache: cache}), tx, nil
 }
 
 func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
-	row, err := d.queryRowPrepared(ctx, d.stmt.GetSQL(), namespace, name)
+	row, err := d.queryRowPreparedRead(ctx, d.stmt.GetSQL(), namespace, name)
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +628,7 @@ func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
 	// Preserve cross-namespace lookup when callers pass empty namespace on a
 	// namespaced (or unscoped test) table.
 	if namespace == "" && !d.clusterScoped {
-		row, err = d.queryRowPrepared(ctx, d.stmt.GetByNameSQL(), name)
+		row, err = d.queryRowPreparedRead(ctx, d.stmt.GetByNameSQL(), name)
 		if err != nil {
 			return nil, err
 		}
@@ -594,8 +671,11 @@ type tableMeta struct {
 // list after=true will return all records after rev, whereas after=false it will return just the latest resourceVersion
 // for each name,namespace pair for all records <= rev
 func (d *db) list(ctx context.Context, namespace, name *string, rev int64, after bool, cont, limit int64, fieldSelector fields.Selector) (tableMeta, []record, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbList")
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbList")
+		defer span.End()
+	}
 
 	if cont > 0 && rev <= 0 {
 		panic("rev must be set when cont is set")
@@ -635,14 +715,14 @@ func (d *db) list(ctx context.Context, namespace, name *string, rev int64, after
 
 	// Prepare statements before opening the read transaction so single-connection
 	// SQLite pools cannot deadlock calling PrepareContext while holding a tx.
-	if _, err := d.prepareStmt(ctx, query); err != nil {
+	if _, err := d.prepareReadStmt(ctx, query); err != nil {
 		return tableMeta{}, nil, err
 	}
-	if _, err := d.prepareStmt(ctx, d.stmt.TableMetaSQL()); err != nil {
+	if _, err := d.prepareReadStmt(ctx, d.stmt.TableMetaSQL()); err != nil {
 		return tableMeta{}, nil, err
 	}
 
-	ctx, tx, err := d.beginTx(ctx, &sql.TxOptions{
+	ctx, tx, err := d.beginReadTx(ctx, &sql.TxOptions{
 		// Repeatable read is needed to ensure that the ListID is consistent across multiple queries
 		Isolation: sql.LevelRepeatableRead,
 		ReadOnly:  true,
@@ -685,7 +765,7 @@ func (d *db) list(ctx context.Context, namespace, name *string, rev int64, after
 }
 
 func (d *db) getTableMeta(ctx context.Context) (meta tableMeta, _ error) {
-	row, err := d.queryRowPrepared(ctx, d.stmt.TableMetaSQL())
+	row, err := d.queryRowPreparedRead(ctx, d.stmt.TableMetaSQL())
 	if err != nil {
 		return meta, err
 	}
@@ -730,7 +810,7 @@ func (d *db) buildListQuery(namespace, name *string, rev int64, after bool, cont
 }
 
 func (d *db) doList(ctx context.Context, query string, args []any) (meta tableMeta, _ []record, _ error) {
-	rows, err := d.queryPrepared(ctx, query, args...)
+	rows, err := d.queryPreparedRead(ctx, query, args...)
 	if err != nil {
 		return meta, nil, err
 	}
@@ -759,6 +839,10 @@ func (d *db) doList(ctx context.Context, query string, args []any) (meta tableMe
 	return meta, records, nil
 }
 
+func (d *db) notifySQL() string {
+	return d.stmt.NotifyWithOriginSQL(d.originID)
+}
+
 func (d *db) prepareWriteStmts(ctx context.Context, includeClearCreated bool) error {
 	if _, err := d.prepareStmt(ctx, d.stmt.InsertSQL()); err != nil {
 		return err
@@ -772,7 +856,7 @@ func (d *db) prepareWriteStmts(ctx context.Context, includeClearCreated bool) er
 		}
 	}
 	if d.notify {
-		if _, err := d.prepareStmt(ctx, d.stmt.NotifySQL()); err != nil {
+		if _, err := d.prepareStmt(ctx, d.notifySQL()); err != nil {
 			return err
 		}
 	}
@@ -780,8 +864,11 @@ func (d *db) prepareWriteStmts(ctx context.Context, includeClearCreated bool) er
 }
 
 func (d *db) insert(ctx context.Context, rec record) (id int64, _ error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbInsert")
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbInsert")
+		defer span.End()
+	}
 
 	if err := d.prepareWriteStmts(ctx, false); err != nil {
 		return 0, err
@@ -885,7 +972,7 @@ func (d *db) doInsert(ctx context.Context, rec record) (id int64, err error) {
 	// announces. It runs in the same transaction, so nobody is told about a row
 	// before they can read it and a rollback announces nothing.
 	if d.notify {
-		if _, err = d.execPrepared(ctx, d.stmt.NotifySQL()); err != nil {
+		if _, err = d.execPrepared(ctx, d.notifySQL()); err != nil {
 			return 0, err
 		}
 	}
@@ -893,8 +980,11 @@ func (d *db) doInsert(ctx context.Context, rec record) (id int64, err error) {
 }
 
 func (d *db) delete(ctx context.Context, r record) (int64, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbDelete")
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbDelete")
+		defer span.End()
+	}
 
 	if err := d.prepareWriteStmts(ctx, true); err != nil {
 		return 0, err
@@ -930,8 +1020,16 @@ func (d *db) delete(ctx context.Context, r record) (int64, error) {
 }
 
 func (d *db) compact(ctx context.Context) (resultCount int64, _ error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbCompact")
-	defer span.End()
+	return d.compactWithOptions(ctx, 0, true)
+}
+
+func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, updateWatermark bool) (resultCount int64, _ error) {
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "dbCompact")
+		defer span.End()
+	}
+
 	for {
 		result, err := d.execContext(ctx, d.stmt.CompactSQL())
 		if err != nil {
@@ -944,8 +1042,35 @@ func (d *db) compact(ctx context.Context) (resultCount int64, _ error) {
 		} else if count == 0 {
 			break
 		}
+		if batchYield > 0 && !sleepContext(ctx, batchYield) {
+			return resultCount, ctx.Err()
+		}
 	}
 
-	_, err := d.execContext(ctx, d.stmt.UpdateCompactionSQL())
-	return resultCount, err
+	// Zero out JSON payloads on historical created=1 rows older than the latest
+	// revision (rn > 1) and within the compaction watermark, releasing ~50% disk
+	// space while preserving UNIQUE (name, namespace, created).
+	if stripSQL := d.stmt.CompactStripSQL(); stripSQL != "" {
+		for {
+			result, err := d.execContext(ctx, stripSQL)
+			if err != nil {
+				return resultCount, err
+			}
+			count, err := result.RowsAffected()
+			if err != nil {
+				return resultCount, err
+			} else if count == 0 {
+				break
+			}
+			if batchYield > 0 && !sleepContext(ctx, batchYield) {
+				return resultCount, ctx.Err()
+			}
+		}
+	}
+
+	if updateWatermark {
+		_, err := d.execContext(ctx, d.stmt.UpdateCompactionSQL())
+		return resultCount, err
+	}
+	return resultCount, nil
 }

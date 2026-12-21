@@ -8,12 +8,13 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/archersmart/arkin/pkg/db/statements"
+	"github.com/jackc/pgx/v5"
 	"k8s.io/klog/v2"
 )
 
@@ -48,12 +49,14 @@ const listenerAppName = "kinm-listener"
 // The connection cannot come from the database/sql pool, because a pooled
 // connection cannot stay blocked waiting for a notification.
 type Listener struct {
-	dsn string
+	dsn      string
+	originID string
 
 	lock   sync.Mutex
 	tables map[string]map[uint64]func()
 	nextID uint64
 	timers map[string]*debounce
+	closed bool
 
 	connected atomic.Bool
 	cancel    context.CancelFunc
@@ -67,10 +70,18 @@ type debounce struct {
 
 // NewListener returns a listener for dsn. It does nothing until Start is called.
 func NewListener(dsn string) *Listener {
+	return NewListenerWithOrigin(dsn, "")
+}
+
+// NewListenerWithOrigin returns a listener that ignores notifications tagged
+// with the same originID ("<table>:<originID>") while staying backwards-compatible
+// with bare "<table>" payloads.
+func NewListenerWithOrigin(dsn, originID string) *Listener {
 	return &Listener{
-		dsn:    dsn,
-		tables: map[string]map[uint64]func(){},
-		timers: map[string]*debounce{},
+		dsn:      dsn,
+		originID: originID,
+		tables:   map[string]map[uint64]func(){},
+		timers:   map[string]*debounce{},
 	}
 }
 
@@ -95,11 +106,20 @@ func (l *Listener) Start() {
 	}()
 }
 
-// Close stops the listener and waits for its connection to be released.
+// Close stops the listener, stops all pending debounce timers, and waits for
+// its connection to be released.
 func (l *Listener) Close() {
 	// Release the lock before waiting. The listener goroutine takes the same lock
 	// to deliver a notification, so holding it here would deadlock.
 	l.lock.Lock()
+	l.closed = true
+	for table, d := range l.timers {
+		if d != nil && d.timer != nil {
+			d.timer.Stop()
+			d.timer = nil
+		}
+		delete(l.timers, table)
+	}
 	cancel, done := l.cancel, l.done
 	l.lock.Unlock()
 
@@ -267,14 +287,20 @@ func (l *Listener) probe(ctx context.Context, conn *pgx.Conn) error {
 	}
 }
 
-// notify wakes table's watches, at most once every notifyDebounce. The first
-// notification after a quiet moment goes through immediately; the ones behind it
-// collapse into a single later wake up, so a burst of writes in one process cannot
-// make every other process list once per write. Combining is safe because a
-// broadcast only asks a watch to list again, and a watch lists everything after
-// its own resource version.
-func (l *Listener) notify(table string) {
+// notify parses optional "<table>:<originID>" payloads, suppresses self-echo
+// notifications when originID matches this process, and wakes table's watches
+// at most once every notifyDebounce.
+func (l *Listener) notify(payload string) {
+	table, origin, hasOrigin := strings.Cut(payload, ":")
+	if hasOrigin && l.originID != "" && origin == l.originID {
+		return
+	}
+
 	l.lock.Lock()
+	if l.closed {
+		l.lock.Unlock()
+		return
+	}
 	if _, ok := l.tables[table]; !ok {
 		// A table this process does not serve.
 		l.lock.Unlock()
@@ -303,6 +329,10 @@ func (l *Listener) notify(table string) {
 // fire delivers the wake up that notify held back.
 func (l *Listener) fire(table string) {
 	l.lock.Lock()
+	if l.closed {
+		l.lock.Unlock()
+		return
+	}
 	d := l.timers[table]
 	if d == nil {
 		l.lock.Unlock()
