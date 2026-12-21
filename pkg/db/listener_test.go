@@ -140,22 +140,158 @@ func TestListenerNotifiesAgainAfterTheDebouncePasses(t *testing.T) {
 }
 
 func TestWatchPollDelay(t *testing.T) {
-	s := &Strategy{}
+	// Single-process SQLite (!postgres): idle polling is completely disabled.
+	sqliteStrat := &Strategy{postgres: false}
+	assert.Equal(t, time.Duration(0), sqliteStrat.watchPollDelay())
 
-	// No listener at all, as on sqlite: the poll is the only way to see another
-	// process, so it stays where it has always been.
+	// Postgres without a listener: falls back to short poll.
+	s := &Strategy{postgres: true}
 	assert.Equal(t, fallbackWatchPollInterval, s.watchPollDelay())
 
+	// Postgres with disconnected listener: still falls back to short poll.
 	l := NewListener("")
 	s.listener = l
 	assert.Equal(t, fallbackWatchPollInterval, s.watchPollDelay())
 
+	// Postgres with connected listener: long jittered safety-net poll.
 	l.connected.Store(true)
 	for range 100 {
 		delay := s.watchPollDelay()
 		assert.GreaterOrEqual(t, delay, watchPollInterval)
 		assert.Less(t, delay, watchPollInterval+watchPollInterval/4)
 	}
+}
+
+func TestListenerOriginSelfEchoSuppression(t *testing.T) {
+	l := NewListenerWithOrigin("", "proc-a")
+	t.Cleanup(l.Close)
+
+	things := newCounter(t, l, "things")
+
+	// Self-originated notification must be ignored completely.
+	l.notify("things:proc-a")
+	assert.Equal(t, int64(0), things.count(), "self-originated notification must be suppressed")
+
+	// Peer notification must be delivered immediately.
+	l.notify("things:proc-b")
+	assert.Equal(t, int64(1), things.count(), "peer notification must wake table")
+
+	// Backwards-compatible bare table name without originID must still be delivered.
+	origDebounce := notifyDebounce
+	notifyDebounce = time.Millisecond
+	t.Cleanup(func() { notifyDebounce = origDebounce })
+	time.Sleep(5 * time.Millisecond)
+
+	l.notify("things")
+	assert.Equal(t, int64(2), things.count(), "bare table payload must remain backwards-compatible")
+}
+
+func TestListenerCloseStopsPendingDebounceTimers(t *testing.T) {
+	origDebounce := notifyDebounce
+	notifyDebounce = 100 * time.Millisecond
+	t.Cleanup(func() { notifyDebounce = origDebounce })
+
+	synctest.Test(t, func(t *testing.T) {
+		l := NewListener("")
+		things := newCounter(t, l, "things")
+
+		// First notify fires immediately; second arms a pending debounce timer in l.timers.
+		l.notify("things")
+		l.notify("things")
+		require.Equal(t, int64(1), things.count())
+		require.NotEmpty(t, l.timers)
+
+		// Closing listener must stop and clear all pending debounce timers.
+		l.Close()
+		assert.Empty(t, l.timers)
+
+		// Advancing past debounce window must NOT fire any delayed callback.
+		time.Sleep(5 * notifyDebounce)
+		synctest.Wait()
+		assert.Equal(t, int64(1), things.count(), "no debounce timer may fire after Listener.Close")
+	})
+}
+
+func TestPeerNotificationO1Fanout(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite simulated peer-notify O(1) fanout test")
+	}
+
+	sqlDB, queries, _ := openCountingSQLiteDB(t)
+	l := NewListenerWithOrigin("", "local-origin")
+	t.Cleanup(l.Close)
+
+	s, err := New(context.Background(), sqlDB, testGVK, newTestScheme(), "o1fanouttest", false, l)
+	require.NoError(t, err)
+	t.Cleanup(s.Destroy)
+
+	watchCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const numWatches = 10
+	channels := make([]<-chan watch.Event, numWatches)
+	for i := range numWatches {
+		ch, err := s.Watch(watchCtx, "default", storage.ListOptions{})
+		require.NoError(t, err)
+		channels[i] = ch
+	}
+
+	// Let all 10 watches settle on the seeded ring buffer.
+	time.Sleep(50 * time.Millisecond)
+
+	// Simulate another replica inserting 3 rows directly into the DB (bypassing local ring).
+	for i := 1; i <= 3; i++ {
+		obj := &TestKind{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("peer-%d", i),
+				Namespace: "default",
+				UID:       ktypes.UID(fmt.Sprintf("uid-peer-%d", i)),
+			},
+			Value: fmt.Sprintf("peer-val-%d", i),
+		}
+		raw, err := json.Marshal(obj)
+		require.NoError(t, err)
+		_, err = sqlDB.Exec(
+			`INSERT INTO "o1fanouttest" (id, name, namespace, uid, created, deleted, value) VALUES ($1, $2, $3, $4, 1, 0, $5)`,
+			i, obj.Name, obj.Namespace, string(obj.UID), string(raw),
+		)
+		require.NoError(t, err)
+	}
+
+	// Reset query counter right before peer notification arrives.
+	queries.Store(0)
+
+	// Self-origin notification must do 0 DB queries and wake nobody.
+	l.notify("o1fanouttest:local-origin")
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int64(0), queries.Load(), "self-echo must execute 0 DB queries")
+
+	// Peer notification arrives -> single per-table loader executes ONE listafter query
+	// and fans out all 3 events through the ring buffer to all 10 watchers!
+	l.notify("o1fanouttest:remote-origin")
+
+	var wg sync.WaitGroup
+	for i := range numWatches {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for expected := 1; expected <= 3; expected++ {
+				select {
+				case ev := <-channels[idx]:
+					assert.Equal(t, watch.Added, ev.Type)
+					assert.Equal(t, fmt.Sprintf("peer-%d", expected), ev.Object.(*TestKind).Name)
+				case <-time.After(3 * time.Second):
+					assert.Failf(t, "timeout", "watcher %d missed event %d", idx, expected)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	time.Sleep(50 * time.Millisecond)
+
+	// O(1) fanout: 1 listafter query for the whole table (NOT 10 queries for 10 watchers!).
+	assert.LessOrEqual(t, queries.Load(), int64(2), "10 watchers must share O(1) peer listafter query via ring buffer")
 }
 
 // --- everything below needs a real Postgres ---

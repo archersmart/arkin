@@ -15,6 +15,12 @@ func TestNotifySQL(t *testing.T) {
 	// sqlite is one process and has no one to tell, and an empty statement is
 	// skipped rather than run.
 	assert.Empty(t, New("things", nil, false).NotifySQL())
+
+	// NotifyWithOriginSQL appends :<originID> for Postgres self-echo suppression
+	// and stays backwards-compatible when originID is empty.
+	assert.Equal(t, "SELECT pg_notify('kinm', 'things:abc123')", New("things", nil, true).NotifyWithOriginSQL("abc123"))
+	assert.Equal(t, "SELECT pg_notify('kinm', 'things')", New("things", nil, true).NotifyWithOriginSQL(""))
+	assert.Empty(t, New("things", nil, false).NotifyWithOriginSQL("abc123"))
 }
 
 func TestDialectMonotonicAndBigIntSQL(t *testing.T) {

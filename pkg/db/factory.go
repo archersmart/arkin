@@ -2,9 +2,12 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -78,30 +81,141 @@ func init() {
 type Factory struct {
 	DB               *gorm.DB
 	SQLDB            *sql.DB
+	readSQLDB        *sql.DB
 	schema           *runtime.Scheme
 	migrationTimeout time.Duration
 	postgres         bool
 	listener         *Listener
+	compactor        *compactor
+	originID         string
+	opts             factoryOptions
 
 	compactionMu    sync.Mutex
 	compactionReady bool
+
+	tablesMu sync.Mutex
+	tables   map[string]*tableState
+
+	closeOnce sync.Once
 }
 
-func NewFactory(schema *runtime.Scheme, dsn string) (*Factory, error) {
+func generateOriginID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+func isSQLiteMemoryDSN(rawDSN string) bool {
+	trimmed := strings.TrimSpace(rawDSN)
+	if trimmed == "" || trimmed == ":memory:" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "file::memory:") {
+		return true
+	}
+	if _, query, ok := strings.Cut(trimmed, "?"); ok {
+		vals, err := url.ParseQuery(query)
+		if err == nil {
+			for _, m := range vals["mode"] {
+				if strings.EqualFold(m, "memory") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sqliteReaderDSN(rawDSN string) string {
+	pathPart, queryPart, hasQuery := strings.Cut(rawDSN, "?")
+	params := url.Values{}
+	if hasQuery {
+		if parsed, err := url.ParseQuery(queryPart); err == nil {
+			params = parsed
+		}
+	}
+	// Avoid write-oriented mode parameters if caller passed them.
+	if modes := params["mode"]; len(modes) > 0 {
+		params.Set("mode", "ro")
+	}
+	params.Add("_pragma", "query_only(ON)")
+	params.Add("_pragma", "busy_timeout(5000)")
+	params.Add("_pragma", "temp_store(MEMORY)")
+	return pathPart + "?" + params.Encode()
+}
+
+func configureSQLiteWriter(sqlDB *sql.DB, isMemory bool) (walActive bool) {
+	sqlDB.SetConnMaxLifetime(0)
+	sqlDB.SetMaxIdleConns(1)
+	sqlDB.SetMaxOpenConns(1)
+
+	if isMemory {
+		return false
+	}
+
+	var busyTimeout int
+	if err := sqlDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err == nil && busyTimeout == 0 {
+		_, _ = sqlDB.Exec("PRAGMA busy_timeout = 5000")
+	}
+	_, _ = sqlDB.Exec("PRAGMA temp_store = MEMORY")
+
+	var journalMode string
+	if err := sqlDB.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err == nil {
+		if !strings.EqualFold(journalMode, "wal") {
+			_ = sqlDB.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode)
+		}
+		walActive = strings.EqualFold(journalMode, "wal")
+	}
+	return walActive
+}
+
+func openSQLiteReaderPool(rawDSN string, poolSize int) (*sql.DB, error) {
+	readerDSN := sqliteReaderDSN(rawDSN)
+	readDB, err := sql.Open("sqlite", readerDSN)
+	if err != nil {
+		return nil, err
+	}
+	readDB.SetConnMaxLifetime(0)
+	readDB.SetMaxOpenConns(poolSize)
+	readDB.SetMaxIdleConns(poolSize)
+
+	if err := readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		return nil, err
+	}
+	return readDB, nil
+}
+
+func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Factory, error) {
+	cfg := defaultFactoryOptions()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	f := &Factory{
-		schema: schema,
+		schema:   schema,
+		originID: generateOriginID(),
+		opts:     cfg,
+		tables:   make(map[string]*tableState),
 	}
 
 	var (
 		gdb                    gorm.Dialector
 		postgres               bool
 		skipDefaultTransaction bool
+		sqliteRawDSN           string
 	)
 	switch {
 	case strings.HasPrefix(dsn, "sqlite://"):
 		// One process, so the in process broadcast already covers every write.
 		skipDefaultTransaction = true
-		gdb = sqlite.Open(strings.TrimPrefix(dsn, "sqlite://"))
+		sqliteRawDSN = strings.TrimPrefix(dsn, "sqlite://")
+		gdb = sqlite.Open(sqliteRawDSN)
 	case strings.HasPrefix(dsn, "postgresql://"):
 		dsn = strings.Replace(dsn, "postgresql://", "postgres://", 1)
 		fallthrough
@@ -127,24 +241,38 @@ func NewFactory(schema *runtime.Scheme, dsn string) (*Factory, error) {
 	if err != nil {
 		return nil, err
 	}
-	sqlDB.SetConnMaxLifetime(maxConnLifetime)
+	readSQLDB := sqlDB
 	if postgres {
+		sqlDB.SetConnMaxLifetime(maxConnLifetime)
 		sqlDB.SetMaxIdleConns(maxIdleConnections)
 		sqlDB.SetMaxOpenConns(maxConnections)
 	} else {
-		sqlDB.SetMaxIdleConns(1)
-		sqlDB.SetMaxOpenConns(1)
+		isMem := isSQLiteMemoryDSN(sqliteRawDSN)
+		walActive := configureSQLiteWriter(sqlDB, isMem)
+		if !isMem && walActive && !cfg.disableReaderPool {
+			if rdb, err := openSQLiteReaderPool(sqliteRawDSN, cfg.readerPoolSize); err == nil {
+				readSQLDB = rdb
+			} else {
+				logrus.Warnf("Failed to open SQLite WAL reader pool, falling back to writer pool: %v", err)
+			}
+		}
 	}
 	f.DB = db
 	f.SQLDB = sqlDB
+	f.readSQLDB = readSQLDB
 	f.postgres = postgres
 
 	if postgres && !notifyDisabled {
 		// One connection of its own, outside the pool, reconnecting by itself. A
 		// database that is not reachable yet is not an error, because watches poll
 		// until it answers.
-		f.listener = NewListener(dsn)
+		f.listener = NewListenerWithOrigin(dsn, f.originID)
 		f.listener.Start()
+	}
+
+	if !cfg.disableCompaction {
+		f.compactor = newCompactor(sqlDB, postgres, cfg.compactionInterval)
+		f.compactor.Start()
 	}
 
 	return f, nil
@@ -157,17 +285,55 @@ func NewFactory(schema *runtime.Scheme, dsn string) (*Factory, error) {
 // leader should not start acting on that. Without a listener there is nothing to
 // do, because the watches are already on the short poll.
 func (f *Factory) Refresh() {
+	f.tablesMu.Lock()
+	tables := make([]*tableState, 0, len(f.tables))
+	for _, ts := range f.tables {
+		if !ts.closed {
+			tables = append(tables, ts)
+		}
+	}
+	f.tablesMu.Unlock()
+
+	for _, ts := range tables {
+		ts.syncFromDB(context.Background())
+	}
 	if f.listener != nil {
 		f.listener.broadcastAll()
 	}
 }
 
-// Close releases the change listener's connection. The pool is shared with every
-// strategy this factory built and is closed by Strategy.Destroy.
+// Close releases the unified compactor, change listener, and database
+// connection pools owned by the factory. Strategy.Destroy never closes shared pools.
 func (f *Factory) Close() {
-	if f.listener != nil {
-		f.listener.Close()
-	}
+	f.closeOnce.Do(func() {
+		if f.compactor != nil {
+			f.compactor.Close()
+		}
+		if f.listener != nil {
+			f.listener.Close()
+		}
+
+		f.tablesMu.Lock()
+		tables := make([]*tableState, 0, len(f.tables))
+		for k, ts := range f.tables {
+			ts.closed = true
+			tables = append(tables, ts)
+			delete(f.tables, k)
+		}
+		f.tablesMu.Unlock()
+
+		for _, ts := range tables {
+			ts.stopPeerSync()
+			ts.db.closeStmts()
+		}
+
+		if f.readSQLDB != nil && f.readSQLDB != f.SQLDB {
+			_ = f.readSQLDB.Close()
+		}
+		if f.SQLDB != nil {
+			_ = f.SQLDB.Close()
+		}
+	})
 }
 
 func (f *Factory) Scheme() *runtime.Scheme {
@@ -204,6 +370,25 @@ func (f *Factory) ensureCompactionTable(ctx context.Context) error {
 	return nil
 }
 
+func (f *Factory) releaseTableState(ts *tableState) {
+	f.tablesMu.Lock()
+	ts.refCount--
+	shouldClose := ts.refCount <= 0 && !ts.closed
+	if shouldClose {
+		ts.closed = true
+		delete(f.tables, ts.tableName)
+	}
+	f.tablesMu.Unlock()
+
+	if shouldClose {
+		if f.compactor != nil {
+			f.compactor.Unregister(ts.tableName)
+		}
+		ts.stopPeerSync()
+		ts.db.closeStmts()
+	}
+}
+
 func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, error) {
 	gvk, err := apiutil.GVKForObject(obj, f.schema)
 	if err != nil {
@@ -225,5 +410,35 @@ func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, er
 	if err := f.ensureCompactionTable(ctx); err != nil {
 		return nil, err
 	}
-	return newDBStrategy(ctx, f.SQLDB, gvk, f.schema, tableName, f.postgres, f.listener, true)
+
+	objTemplate, objListTemplate, fieldNames, indexFields, namespaceScoped, err := inspectObjectTemplates(f.schema, gvk)
+	if err != nil {
+		return nil, err
+	}
+
+	f.tablesMu.Lock()
+	if ts, ok := f.tables[tableName]; ok && !ts.closed {
+		ts.refCount++
+		f.tablesMu.Unlock()
+		return newStrategyHandle(ts, objTemplate, objListTemplate, f.schema, namespaceScoped, func() {
+			f.releaseTableState(ts)
+		}), nil
+	}
+
+	ts, err := newTableState(ctx, f.SQLDB, f.readSQLDB, gvk, objTemplate, tableName, fieldNames, indexFields, !namespaceScoped, f.postgres, f.listener, f.originID, f.opts.watchRingSize, true)
+	if err != nil {
+		f.tablesMu.Unlock()
+		return nil, err
+	}
+	ts.refCount = 1
+	f.tables[tableName] = ts
+	f.tablesMu.Unlock()
+
+	if f.compactor != nil {
+		f.compactor.Register(ts)
+	}
+
+	return newStrategyHandle(ts, objTemplate, objListTemplate, f.schema, namespaceScoped, func() {
+		f.releaseTableState(ts)
+	}), nil
 }
