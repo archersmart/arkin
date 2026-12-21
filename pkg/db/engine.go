@@ -409,8 +409,10 @@ func (te *tableEngine) Create(ctx context.Context, object types.Object) (types.O
 		return nil, err
 	}
 
-	result := object.DeepCopyObject().(types.Object)
-	result.SetResourceVersion(strconv.FormatInt(id, 10))
+	result, err := te.canonicalizePersisted(id, val)
+	if err != nil {
+		return nil, err
+	}
 
 	if te.cache != nil {
 		te.cache.ApplyWrite(id, result)
@@ -420,6 +422,14 @@ func (te *tableEngine) Create(ctx context.Context, object types.Object) (types.O
 		Object: result.DeepCopyObject(),
 	})
 	return result, nil
+}
+
+func (te *tableEngine) canonicalizePersisted(id int64, persistedJSON []byte) (types.Object, error) {
+	canonical := te.New()
+	if err := (&record{id: id, value: persistedJSON}).Unmarshal(canonical); err != nil {
+		return nil, err
+	}
+	return canonical, nil
 }
 
 func (te *tableEngine) Get(ctx context.Context, namespace, name string) (types.Object, error) {
@@ -514,10 +524,16 @@ func (te *tableEngine) Update(ctx context.Context, obj types.Object, updateGener
 		value:      val,
 	}
 
+	persistedVal := val
 	if updateGeneration {
 		rec.onChanged = func() ([]byte, error) {
 			obj.SetGeneration(obj.GetGeneration() + 1)
-			return json.Marshal(obj)
+			nextVal, marshalErr := json.Marshal(obj)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			persistedVal = nextVal
+			return nextVal, nil
 		}
 	}
 
@@ -535,25 +551,29 @@ func (te *tableEngine) Update(ctx context.Context, obj types.Object, updateGener
 		return nil, err
 	}
 
-	obj.SetResourceVersion(strconv.FormatInt(id, 10))
-
 	// Only publish to the ring buffer and wake watches if a new Revision was
 	// actually committed (id != resourceVersion filters out no-op deduplicated updates).
 	if id != resourceVersion {
+		result, canonErr := te.canonicalizePersisted(id, persistedVal)
+		if canonErr != nil {
+			return nil, canonErr
+		}
 		evType := watch.Modified
 		if isDelete {
 			evType = watch.Deleted
 			if te.cache != nil {
-				te.cache.ApplyDelete(id, obj.GetNamespace(), obj.GetName())
+				te.cache.ApplyDelete(id, result.GetNamespace(), result.GetName())
 			}
 		} else if te.cache != nil {
-			te.cache.ApplyWrite(id, obj)
+			te.cache.ApplyWrite(id, result)
 		}
-		te.publish(id, obj.GetNamespace(), obj.GetName(), watch.Event{
+		te.publish(id, result.GetNamespace(), result.GetName(), watch.Event{
 			Type:   evType,
-			Object: obj.DeepCopyObject(),
+			Object: result.DeepCopyObject(),
 		})
+		return result, nil
 	}
+	obj.SetResourceVersion(strconv.FormatInt(id, 10))
 	return obj, nil
 }
 
