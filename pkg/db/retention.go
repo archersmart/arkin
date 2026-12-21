@@ -335,8 +335,7 @@ func (te *tableEngine) runRetentionPass(ctx context.Context, now time.Time) (pur
 
 	if purgedRows > 0 {
 		te.InvalidateCache()
-		te.ring.Reset(resetRev)
-		te.broadcastChange()
+		te.watch.ResetWatermark(resetRev)
 		if te.metrics != nil {
 			te.metrics.AddCompactionRevisionsPurged(tableName, purgedRows)
 			if purgedBytes > 0 {

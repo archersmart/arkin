@@ -38,31 +38,19 @@ type Watcher interface {
 }
 
 type WatchAdapter struct {
-	strategy        Watcher
-	namespaceScoped bool
-	scopedCached    bool
+	strategy Watcher
+	scoper   cachedScoper
 }
 
 func NewWatch(strategy Watcher) *WatchAdapter {
-	adapter := &WatchAdapter{
+	return &WatchAdapter{
 		strategy: strategy,
+		scoper:   newCachedScoper(strategy),
 	}
-	if strategy != nil {
-		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
-		adapter.scopedCached = true
-	}
-	return adapter
 }
 
 func (w *WatchAdapter) Watch(ctx context.Context, options *metainternalversion.ListOptions) (watch.Interface, error) {
-	label := labels.Everything()
-	if options != nil && options.LabelSelector != nil {
-		label = options.LabelSelector
-	}
-	field := fields.Everything()
-	if options != nil && options.FieldSelector != nil {
-		field = options.FieldSelector
-	}
+	label, field := selectorsFromListOptions(options)
 	predicate := w.predicate(label, field)
 
 	resourceVersion := ""
@@ -94,21 +82,9 @@ func (w *WatchAdapter) NamespaceScoped() bool {
 	if w == nil {
 		return true
 	}
-	if w.scopedCached {
-		return w.namespaceScoped
-	}
-	return resolveNamespaceScoped(w.strategy)
+	return w.scoper.namespaceScopedFor(w.strategy)
 }
 
 func (w *WatchAdapter) predicate(label labels.Selector, field fields.Selector) storage.SelectionPredicate {
-	result := storage.SelectionPredicate{
-		Label: label,
-		Field: field,
-	}
-	if attr, ok := w.strategy.(GetAttr); ok {
-		result.GetAttrs = attr.GetAttr
-	} else {
-		result.GetAttrs = types.DefaultGetAttr(w)
-	}
-	return result
+	return buildSelectionPredicate(w.strategy, w, label, field)
 }

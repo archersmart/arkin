@@ -38,8 +38,9 @@ type maintainedTable interface {
 // registered dirty tables round-robin in a single goroutine. Idle tables are
 // skipped completely with zero SQL statements and zero write transactions.
 type compactor struct {
-	dialect  dialect
-	interval time.Duration
+	dialect    dialect
+	interval   time.Duration
+	firstDelay time.Duration
 
 	mu       sync.Mutex
 	tables   []maintainedTable
@@ -113,14 +114,18 @@ func (c *compactor) Unregister(tableName string) {
 }
 
 func (c *compactor) Start() {
+	c.StartWithContext(context.Background())
+}
+
+func (c *compactor) StartWithContext(ctx context.Context) {
 	if c == nil {
 		return
 	}
 	c.startOnce.Do(func() {
-		ctx, cancel := context.WithCancel(context.Background())
+		runCtx, cancel := context.WithCancel(ctx)
 		c.cancel = cancel
 		c.done = make(chan struct{})
-		go c.run(ctx)
+		go c.run(runCtx)
 	})
 }
 
@@ -157,7 +162,11 @@ func (c *compactor) nextWakeDelay(now, nextCompaction time.Time) time.Duration {
 func (c *compactor) run(ctx context.Context) {
 	defer close(c.done)
 
-	nextCompaction := time.Now().Add(c.interval)
+	first := c.firstDelay
+	if first <= 0 {
+		first = c.interval
+	}
+	nextCompaction := time.Now().Add(first)
 	timer := time.NewTimer(c.nextWakeDelay(time.Now(), nextCompaction))
 	defer timer.Stop()
 

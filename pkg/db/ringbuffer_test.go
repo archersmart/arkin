@@ -515,7 +515,7 @@ func TestFailedAndNoOpWritesDoNotBroadcast(t *testing.T) {
 	require.NoError(t, err)
 
 	// Capture waitChange channel before failed & no-op writes.
-	changed := s.engine.waitChange()
+	changed := s.engine.watch.waitChange()
 
 	// 1. Failed Create (missing UID).
 	_, err = s.Create(context.Background(), &TestKind{

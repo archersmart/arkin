@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/watch"
+	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/apiserver/pkg/storage"
 )
@@ -25,6 +26,7 @@ type inMemoryCompleteStrategy struct {
 	scheme *runtime.Scheme
 	stored types.Object
 	rv     int
+	gets   int
 }
 
 func (m *inMemoryCompleteStrategy) Create(_ context.Context, obj types.Object) (types.Object, error) {
@@ -38,6 +40,7 @@ func (m *inMemoryCompleteStrategy) Create(_ context.Context, obj types.Object) (
 func (m *inMemoryCompleteStrategy) New() types.Object { return &testWidget{} }
 
 func (m *inMemoryCompleteStrategy) Get(_ context.Context, _, name string) (types.Object, error) {
+	m.gets++
 	if m.stored == nil || m.stored.GetName() != name {
 		return nil, apierrors.NewNotFound(schema.GroupResource{Group: "test.arkin.io", Resource: "testwidgets"}, name)
 	}
@@ -500,4 +503,62 @@ func TestWithStrictStatusIsolationMinimalBasePreservesDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, hooked.convertToTableCalled)
 	require.Equal(t, "CustomCol", tblCustom.ColumnDefinitions[0].Name)
+}
+
+func TestStatusStoreStrictIsolationAvoidsRedundantGet(t *testing.T) {
+	scheme := newTestWidgetScheme()
+	base := &inMemoryCompleteStrategy{
+		scheme: scheme,
+		rv:     1,
+		stored: &testWidget{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "w1",
+				Namespace:       "default",
+				ResourceVersion: "1",
+				Labels:          map[string]string{"env": "prod"},
+			},
+			Spec:   testWidgetSpec{Message: "original"},
+			Status: testWidgetStatus{Phase: "Pending"},
+		},
+	}
+
+	strict := WithStrictStatusIsolation(base)
+	statusStore := NewStatus(scheme, strict)
+
+	objInfo := rest.DefaultUpdatedObjectInfo(&testWidget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "w1",
+			Namespace:       "default",
+			ResourceVersion: "1",
+			Labels:          map[string]string{"env": "clobbered"},
+		},
+		Spec:   testWidgetSpec{Message: "clobbered"},
+		Status: testWidgetStatus{Phase: "Ready"},
+	})
+
+	reqCtx := genericapirequest.WithNamespace(context.Background(), "default")
+	out, created, err := statusStore.Update(reqCtx, "w1", objInfo, nil, nil, false, &metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Equal(t, 1, base.gets, "UpdateAdapter native strict /status merge must reuse existing object without a redundant Get")
+
+	got := out.(*testWidget)
+	require.Equal(t, "Ready", got.Status.Phase)
+	require.Equal(t, "original", got.Spec.Message)
+	require.Equal(t, map[string]string{"env": "prod"}, got.Labels)
+
+	// An UpdatedObjectInfo that mutates oldObj in place must NOT corrupt preserved Spec/metadata.
+	mutatingInfo := rest.DefaultUpdatedObjectInfo(nil, func(_ context.Context, _, oldObj runtime.Object) (runtime.Object, error) {
+		w := oldObj.(*testWidget)
+		w.Spec.Message = "mutated-in-place"
+		w.Labels["env"] = "corrupted"
+		w.Status.Phase = "MutatedStatus"
+		return w, nil
+	})
+	out2, _, err := statusStore.Update(reqCtx, "w1", mutatingInfo, nil, nil, false, &metav1.UpdateOptions{})
+	require.NoError(t, err)
+	got2 := out2.(*testWidget)
+	require.Equal(t, "MutatedStatus", got2.Status.Phase)
+	require.Equal(t, "original", got2.Spec.Message, "in-place mutation of oldObj must not leak into persisted Spec")
+	require.Equal(t, map[string]string{"env": "prod"}, got2.Labels, "in-place mutation of oldObj must not leak into persisted Labels")
 }

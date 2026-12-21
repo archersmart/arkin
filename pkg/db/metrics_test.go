@@ -115,7 +115,7 @@ func TestMetricsDBQueriesWatchFanoutFallbackAndCompaction(t *testing.T) {
 
 	// Push 5 writes rapidly while not draining wSlow until after ring overflow?
 	// Even simpler: create a new object, let wSlow's cursor lag behind ring baseRev via Reset.
-	s.engine.ring.Reset(mustParseInt64(t, curObj.GetResourceVersion()) + 100)
+	s.engine.watch.ResetWatermark(mustParseInt64(t, curObj.GetResourceVersion()) + 100)
 	next := curObj.DeepCopyObject().(*TestKind)
 	next.Value = "trigger-fallback"
 	_, err = s.Update(ctx, next)
