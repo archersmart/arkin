@@ -55,12 +55,17 @@ func NewCreate(schema *runtime.Scheme, strategy Creater) *CreateAdapter {
 			generateNameCollisionRetryLimit = limit
 		}
 	}
-	return &CreateAdapter{
+	adapter := &CreateAdapter{
 		NameGenerator:          names.SimpleNameGenerator,
 		Scheme:                 schema,
 		strategy:               strategy,
 		generateNameRetryLimit: generateNameCollisionRetryLimit,
 	}
+	if strategy != nil {
+		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
+		adapter.scopedCached = true
+	}
+	return adapter
 }
 
 type CreateAdapter struct {
@@ -72,6 +77,8 @@ type CreateAdapter struct {
 	NameValidator          NameValidator
 	PrepareForCreater      PrepareForCreator
 	generateNameRetryLimit int
+	namespaceScoped        bool
+	scopedCached           bool
 }
 
 func (a *CreateAdapter) New() runtime.Object {
@@ -80,7 +87,14 @@ func (a *CreateAdapter) New() runtime.Object {
 
 func (a *CreateAdapter) Create(ctx context.Context, obj runtime.Object, createValidation rest.ValidateObjectFunc, options *metav1.CreateOptions) (runtime.Object, error) {
 	retriesRenaming := a.generateNameRetryLimit
-	original := obj.DeepCopyObject()
+	var original runtime.Object
+	if objectMeta, err := meta.Accessor(obj); err == nil {
+		if len(objectMeta.GetGenerateName()) > 0 && len(objectMeta.GetName()) == 0 && retriesRenaming > 1 {
+			if requestInfo, ok := request.RequestInfoFrom(ctx); !ok || requestInfo.Name == "" {
+				original = obj.DeepCopyObject()
+			}
+		}
+	}
 
 	for {
 		if objectMeta, err := meta.Accessor(obj); err == nil {
@@ -180,11 +194,11 @@ func (a *CreateAdapter) Canonicalize(obj runtime.Object) {
 }
 
 func (a *CreateAdapter) NamespaceScoped() bool {
-	if o, ok := a.strategy.(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if a == nil {
+		return true
 	}
-	if o, ok := a.strategy.New().(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if a.scopedCached {
+		return a.namespaceScoped
 	}
-	return true
+	return resolveNamespaceScoped(a.strategy)
 }

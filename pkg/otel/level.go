@@ -1,6 +1,9 @@
 package otel
 
-import "os"
+import (
+	"os"
+	"sync/atomic"
+)
 
 type Level string
 
@@ -12,12 +15,31 @@ const (
 	DefaultLevel = LevelOff
 )
 
+var cachedLevel atomic.Int32
+
+func init() {
+	RefreshLevel()
+}
+
 func ParseLevel(v string) Level {
 	return Level(v).normalized()
 }
 
+// CurrentLevel returns the cached trace level without hitting os.Getenv on the hot path.
 func CurrentLevel() Level {
-	return ParseLevel(os.Getenv("KINM_TRACE_LEVEL"))
+	return levelFromRank(cachedLevel.Load())
+}
+
+// RefreshLevel reloads KINM_TRACE_LEVEL from the environment into the atomic cache.
+func RefreshLevel() Level {
+	l := ParseLevel(os.Getenv("KINM_TRACE_LEVEL"))
+	SetLevel(l)
+	return l
+}
+
+// SetLevel updates the cached trace level directly (useful for tests and runtime configuration).
+func SetLevel(l Level) {
+	cachedLevel.Store(int32(levelRank(l.normalized())))
 }
 
 func (l Level) normalized() Level {
@@ -41,5 +63,16 @@ func levelRank(l Level) int {
 		return 1
 	default:
 		return 0
+	}
+}
+
+func levelFromRank(rank int32) Level {
+	switch rank {
+	case 2:
+		return LevelVerbose
+	case 1:
+		return LevelBasic
+	default:
+		return LevelOff
 	}
 }
