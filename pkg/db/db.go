@@ -5,9 +5,6 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
-	stderrors "errors"
-	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +12,6 @@ import (
 	"github.com/archersmart/arkin/pkg/db/errors"
 	"github.com/archersmart/arkin/pkg/db/statements"
 	kotel "github.com/archersmart/arkin/pkg/otel"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/trace"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/fields"
@@ -64,6 +60,7 @@ type db struct {
 	sqlDB     *sql.DB
 	readSQLDB *sql.DB
 	stmt      *statements.Statements
+	dialect   dialect
 	gvk       schema.GroupVersionKind
 	// notify announces every write on the shared LISTEN/NOTIFY channel. Off unless
 	// New was given a Listener, since otherwise nothing is listening.
@@ -80,6 +77,13 @@ type db struct {
 
 	stmts     *stmtCache
 	readStmts *stmtCache
+}
+
+func (d *db) getDialect() dialect {
+	if d.dialect != nil {
+		return d.dialect
+	}
+	return dialectFor(d.stmt != nil && d.stmt.Postgres())
 }
 
 func (d *db) readerDB() *sql.DB {
@@ -244,335 +248,20 @@ func (d *db) migrate(ctx context.Context, extraColumnNames, indexFields []string
 	d.extraFieldColumns = make(map[string]string, len(extraColumnNames))
 	for i, name := range extraColumnNames {
 		d.extraFieldNames[name] = i
-		d.extraFieldColumns[name] = strings.ReplaceAll(name, ".", "_")
+		d.extraFieldColumns[name] = statements.NormalizeColumnName(name)
 	}
 
-	if !d.stmt.Postgres() {
-		return d.migrateSQLite(ctx, extraColumnNames, indexFields)
-	}
-	return d.migratePostgres(ctx, extraColumnNames, indexFields)
+	return d.getDialect().MigrateTable(ctx, d, extraColumnNames, indexFields)
 }
 
 func normalizeIndexColumns(fields []string) []string {
 	var cols []string
 	for _, f := range fields {
 		if f != "" {
-			cols = append(cols, strings.ToLower(strings.ReplaceAll(f, ".", "_")))
+			cols = append(cols, strings.ToLower(statements.NormalizeColumnName(f)))
 		}
 	}
 	return cols
-}
-
-func (d *db) sqliteObjectExists(ctx context.Context, objType, name string) (bool, error) {
-	var exists int
-	err := d.queryRowContext(ctx,
-		"SELECT 1 FROM sqlite_master WHERE type = $1 AND name = $2",
-		objType, name,
-	).Scan(&exists)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (d *db) sqliteTableColumns(ctx context.Context, tableName string) (map[string]struct{}, error) {
-	rows, err := d.queryContext(ctx, fmt.Sprintf(`PRAGMA table_info("%s")`, tableName))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	cols := make(map[string]struct{})
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			colType   string
-			notNull   int
-			dfltValue sql.NullString
-			pk        int
-		)
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return nil, err
-		}
-		cols[strings.ToLower(name)] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return cols, nil
-}
-
-func (d *db) sqliteIndexColumns(ctx context.Context, indexName string) ([]string, error) {
-	rows, err := d.queryContext(ctx, fmt.Sprintf(`PRAGMA index_info("%s")`, indexName))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var cols []string
-	for rows.Next() {
-		var (
-			seqno int
-			cid   int
-			name  sql.NullString
-		)
-		if err := rows.Scan(&seqno, &cid, &name); err != nil {
-			return nil, err
-		}
-		cols = append(cols, strings.ToLower(name.String))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return cols, nil
-}
-
-func (d *db) migrateSQLite(ctx context.Context, extraColumnNames, indexFields []string) error {
-	tableName := d.stmt.TableName()
-	compositeIdxName := fmt.Sprintf("idx_%s_ns_name_id", tableName)
-	fieldIdxName := fmt.Sprintf("idx_%s_field_names", tableName)
-
-	var needCompaction bool
-	if !d.compactionReady {
-		exists, err := d.sqliteObjectExists(ctx, "table", "compaction")
-		if err != nil {
-			return err
-		}
-		needCompaction = !exists
-	}
-
-	tableExists, err := d.sqliteObjectExists(ctx, "table", tableName)
-	if err != nil {
-		return err
-	}
-
-	var (
-		missingCols        []string
-		hasCompositeIdx    bool
-		needDropFieldIdx   bool
-		needCreateFieldIdx bool
-	)
-
-	desiredIndexCols := normalizeIndexColumns(indexFields)
-
-	if tableExists {
-		existingCols, err := d.sqliteTableColumns(ctx, tableName)
-		if err != nil {
-			return err
-		}
-		for _, name := range extraColumnNames {
-			col := strings.ToLower(strings.ReplaceAll(name, ".", "_"))
-			if _, ok := existingCols[col]; !ok {
-				missingCols = append(missingCols, name)
-			}
-		}
-
-		hasCompositeIdx, err = d.sqliteObjectExists(ctx, "index", compositeIdxName)
-		if err != nil {
-			return err
-		}
-
-		hasFieldIdx, err := d.sqliteObjectExists(ctx, "index", fieldIdxName)
-		if err != nil {
-			return err
-		}
-		if hasFieldIdx {
-			if len(desiredIndexCols) == 0 {
-				needDropFieldIdx = true
-			} else {
-				currentCols, err := d.sqliteIndexColumns(ctx, fieldIdxName)
-				if err != nil {
-					return err
-				}
-				if !slices.Equal(currentCols, desiredIndexCols) {
-					needDropFieldIdx = true
-					needCreateFieldIdx = true
-				}
-			}
-		} else if len(desiredIndexCols) > 0 {
-			needCreateFieldIdx = true
-		}
-	} else {
-		missingCols = extraColumnNames
-		if len(desiredIndexCols) > 0 {
-			needCreateFieldIdx = true
-		}
-	}
-
-	var ddl []string
-	if needCompaction {
-		ddl = append(ddl, d.stmt.CreateCompactionSQL())
-	}
-	if !tableExists {
-		ddl = append(ddl, d.stmt.CreateSQL())
-	}
-	if !hasCompositeIdx {
-		ddl = append(ddl, d.stmt.CreateCompositeIndexSQL())
-	}
-	for _, name := range missingCols {
-		ddl = append(ddl, d.stmt.AddColumnSQL(name))
-	}
-	if needDropFieldIdx {
-		ddl = append(ddl, d.stmt.DropFieldsIndexSQL())
-	}
-	if needCreateFieldIdx {
-		if idxSQL := d.stmt.AddFieldsIndexSQL(indexFields); idxSQL != "" {
-			ddl = append(ddl, idxSQL)
-		}
-	}
-
-	if len(ddl) == 0 {
-		return nil
-	}
-
-	txCtx, tx, err := d.beginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = tx.Rollback()
-	}()
-
-	for _, q := range ddl {
-		if _, err := d.execContext(txCtx, q); err != nil {
-			return err
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	d.closeStmts()
-	return nil
-}
-
-const postgresColumnDataTypeSQL = `SELECT data_type FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(current_schema(), ''), 'public') AND table_name = $1 AND column_name = $2`
-
-func postgresAlterColumnBigIntSQL(tableName, columnName string) string {
-	return fmt.Sprintf(`ALTER TABLE "%s" ALTER COLUMN "%s" TYPE BIGINT`, tableName, columnName)
-}
-
-func ensurePostgresColumnBigIntOnDB(ctx context.Context, sqlDB *sql.DB, tableName, columnName string) error {
-	var dataType string
-	err := sqlDB.QueryRowContext(ctx, postgresColumnDataTypeSQL, tableName, columnName).Scan(&dataType)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if strings.EqualFold(strings.TrimSpace(dataType), "integer") {
-		if _, err := sqlDB.ExecContext(ctx, postgresAlterColumnBigIntSQL(tableName, columnName)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (d *db) ensurePostgresColumnBigInt(ctx context.Context, tableName, columnName string) error {
-	var dataType string
-	err := d.queryRowContext(ctx, postgresColumnDataTypeSQL, tableName, columnName).Scan(&dataType)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if strings.EqualFold(strings.TrimSpace(dataType), "integer") {
-		if _, err := d.execContext(ctx, postgresAlterColumnBigIntSQL(tableName, columnName)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (d *db) migratePostgres(ctx context.Context, extraColumnNames, indexFields []string) error {
-	if !d.compactionReady {
-		if _, err := d.execContext(ctx, d.stmt.CreateCompactionSQL()); err != nil {
-			return err
-		}
-		if err := d.ensurePostgresColumnBigInt(ctx, "compaction", "id"); err != nil {
-			return err
-		}
-	}
-
-	if _, err := d.execContext(ctx, d.stmt.CreateSQL()); err != nil {
-		return err
-	}
-
-	if err := d.ensurePostgresColumnBigInt(ctx, d.stmt.TableName(), "id"); err != nil {
-		return err
-	}
-	if err := d.ensurePostgresColumnBigInt(ctx, d.stmt.TableName(), "previous_id"); err != nil {
-		return err
-	}
-
-	if _, err := d.execContext(ctx, d.stmt.CreateCompositeIndexSQL()); err != nil {
-		return err
-	}
-
-	var count int
-	for _, name := range extraColumnNames {
-		if err := d.queryRowContext(ctx, d.stmt.CheckColumnSQL(name)).Scan(&count); err == nil && count > 0 {
-			continue
-		}
-
-		if _, err := d.execContext(ctx, d.stmt.AddColumnSQL(name)); err != nil {
-			var pgErr *pgconn.PgError
-			if stderrors.As(err, &pgErr) && pgErr.Code == "42701" {
-				continue
-			}
-			return err
-		}
-	}
-
-	desiredIndexCols := normalizeIndexColumns(indexFields)
-	fieldIdxName := fmt.Sprintf("idx_%s_field_names", d.stmt.TableName())
-
-	var existingDef string
-	err := d.queryRowContext(ctx,
-		"SELECT indexdef FROM pg_indexes WHERE schemaname = COALESCE(NULLIF(current_schema(), ''), 'public') AND tablename = $1 AND indexname = $2",
-		d.stmt.TableName(), fieldIdxName,
-	).Scan(&existingDef)
-
-	switch err {
-	case sql.ErrNoRows:
-		if len(desiredIndexCols) > 0 {
-			if _, err = d.execContext(ctx, d.stmt.AddFieldsIndexSQL(indexFields)); err != nil {
-				return err
-			}
-		}
-	case nil:
-		expectedSuffix := "(" + strings.Join(desiredIndexCols, ", ") + ")"
-		if len(desiredIndexCols) == 0 {
-			if _, err = d.execContext(ctx, d.stmt.DropFieldsIndexSQL()); err != nil {
-				return err
-			}
-		} else if !strings.HasSuffix(strings.ToLower(existingDef), expectedSuffix) {
-			if _, err = d.execContext(ctx, d.stmt.DropFieldsIndexSQL()); err != nil {
-				return err
-			}
-			if _, err = d.execContext(ctx, d.stmt.AddFieldsIndexSQL(indexFields)); err != nil {
-				return err
-			}
-		}
-	default:
-		if _, err = d.execContext(ctx, d.stmt.DropFieldsIndexSQL()); err != nil {
-			return err
-		}
-		if len(desiredIndexCols) > 0 {
-			if _, err = d.execContext(ctx, d.stmt.AddFieldsIndexSQL(indexFields)); err != nil {
-				return err
-			}
-		}
-	}
-
-	d.closeStmts()
-	return nil
 }
 
 type txKey struct{}
@@ -722,18 +411,50 @@ func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
 	return nil, errors.NewNotFound(d.gvk, name)
 }
 
-func (d *db) scanSingleRow(row *sql.Row) (*record, error) {
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+// scanRecord decodes the 8 core Revision columns into a record.
+func scanRecord(scanner rowScanner) (record, error) {
 	var (
 		r       record
 		created sql.NullInt16
 	)
-	if err := row.Scan(
+	if err := scanner.Scan(
 		&r.id, &r.name, &r.namespace, &r.previousID, &r.uid, &created, &r.deleted, &r.value,
 	); err != nil {
-		return nil, err
+		return record{}, err
 	}
 	if created.Valid {
 		r.created = created.Int16
+	}
+	return r, nil
+}
+
+// scanListRecord decodes tableMeta plus the 8 core Revision columns from a list row.
+func scanListRecord(scanner rowScanner, meta *tableMeta) (record, error) {
+	var (
+		r       record
+		created sql.NullInt16
+	)
+	if err := scanner.Scan(
+		&meta.ListID,
+		&meta.CompactionID,
+		&r.id, &r.name, &r.namespace, &r.previousID, &r.uid, &created, &r.deleted, &r.value,
+	); err != nil {
+		return record{}, err
+	}
+	if created.Valid {
+		r.created = created.Int16
+	}
+	return r, nil
+}
+
+func (d *db) scanSingleRow(row *sql.Row) (*record, error) {
+	r, err := scanRecord(row)
+	if err != nil {
+		return nil, err
 	}
 	return &r, nil
 }
@@ -901,18 +622,9 @@ func (d *db) doList(ctx context.Context, query string, args []any) (meta tableMe
 
 	var records []record
 	for rows.Next() {
-		var (
-			r       record
-			created sql.NullInt16
-		)
-		if err := rows.Scan(
-			&meta.ListID,
-			&meta.CompactionID,
-			&r.id, &r.name, &r.namespace, &r.previousID, &r.uid, &created, &r.deleted, &r.value); err != nil {
+		r, err := scanListRecord(rows, &meta)
+		if err != nil {
 			return meta, nil, err
-		}
-		if created.Valid {
-			r.created = created.Int16
 		}
 		records = append(records, r)
 	}
@@ -1045,9 +757,7 @@ func (d *db) doInsert(ctx context.Context, rec record) (id int64, err error) {
 		err = row.Scan(&id)
 	}
 	d.finishDBQuery("insert", start, false)
-	if pgErr, ok := err.(sqlError); ok && pgErr.SQLState() == "23505" {
-		return 0, errors.NewAlreadyExists(d.gvk, rec.name)
-	} else if sqliteErr, ok := err.(sqlCode); ok && sqliteErr.Code() == 2067 {
+	if d.getDialect().IsAlreadyExists(err) {
 		return 0, errors.NewAlreadyExists(d.gvk, rec.name)
 	} else if err != nil {
 		return 0, err
@@ -1108,40 +818,21 @@ func (d *db) compact(ctx context.Context) (resultCount int64, _ error) {
 	return d.compactWithOptions(ctx, 0, true)
 }
 
-func (d *db) estimateCompactPurgeBytes(ctx context.Context) int64 {
-	tableName := d.stmt.TableName()
-	q := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM "%s" WHERE id IN (
-		SELECT id FROM (
-			SELECT id, deleted, created, previous_id,
-			       row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
-			FROM "%s"
-			WHERE id <= COALESCE((SELECT id FROM compaction WHERE name = '%s'), 0)
-		) AS subquery
-		WHERE deleted = 1 OR (rn > 1 AND created IS NULL) OR (previous_id IS NULL AND created IS NULL)
-		ORDER BY id
-		LIMIT 500
-	)`, tableName, tableName, tableName)
+func (d *db) estimateCompactBytes(ctx context.Context, query string) int64 {
+	if query == "" {
+		return 0
+	}
 	var bytes int64
-	_ = d.queryRowContext(ctx, q).Scan(&bytes)
+	_ = d.queryRowContext(ctx, query).Scan(&bytes)
 	return bytes
 }
 
+func (d *db) estimateCompactPurgeBytes(ctx context.Context) int64 {
+	return d.estimateCompactBytes(ctx, d.stmt.CompactEstimatePurgeBytesSQL())
+}
+
 func (d *db) estimateCompactStripBytes(ctx context.Context) int64 {
-	tableName := d.stmt.TableName()
-	q := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM "%s" WHERE id IN (
-		SELECT id FROM (
-			SELECT id, created, value,
-			       row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
-			FROM "%s"
-			WHERE id <= COALESCE((SELECT id FROM compaction WHERE name = '%s'), 0)
-		) AS subquery
-		WHERE rn > 1 AND created = 1 AND value != ''
-		ORDER BY id
-		LIMIT 500
-	)`, tableName, tableName, tableName)
-	var bytes int64
-	_ = d.queryRowContext(ctx, q).Scan(&bytes)
-	return bytes
+	return d.estimateCompactBytes(ctx, d.stmt.CompactEstimateStripBytesSQL())
 }
 
 func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, updateWatermark bool) (resultCount int64, _ error) {

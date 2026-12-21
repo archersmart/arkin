@@ -2,12 +2,8 @@ package db
 
 import (
 	"context"
-	"database/sql"
-	"hash/fnv"
 	"sync"
 	"time"
-
-	"k8s.io/klog/v2"
 )
 
 const defaultSQLiteBatchYield = 5 * time.Millisecond
@@ -26,18 +22,28 @@ const (
 	compactionNeedsWatermark compactionPhase = 2
 )
 
+// maintainedTable is the narrow seam between the unified compactor scheduler
+// and each per-Resource tableEngine.
+type maintainedTable interface {
+	TableName() string
+	NeedsCompaction() bool
+	CompactStep(ctx context.Context) bool
+	HasRetention() bool
+	RetentionNextDue(now time.Time) (time.Time, bool)
+	RetentionIsDue(now time.Time) bool
+	RunRetention(ctx context.Context, now time.Time) bool
+}
+
 // compactor is a Factory-level unified compaction scheduler that iterates
 // registered dirty tables round-robin in a single goroutine. Idle tables are
 // skipped completely with zero SQL statements and zero write transactions.
 type compactor struct {
-	sqlDB      *sql.DB
-	postgres   bool
-	interval   time.Duration
-	batchYield time.Duration
+	dialect  dialect
+	interval time.Duration
 
 	mu       sync.Mutex
-	tables   []*tableState
-	tableSet map[string]*tableState
+	tables   []maintainedTable
+	tableSet map[string]maintainedTable
 	cursor   int
 
 	wakeCh    chan struct{}
@@ -47,36 +53,34 @@ type compactor struct {
 	closeOnce sync.Once
 }
 
-func newCompactor(sqlDB *sql.DB, postgres bool, interval time.Duration) *compactor {
+func newCompactor(d dialect, interval time.Duration) *compactor {
 	if interval <= 0 {
 		interval = compactionInterval
 	}
-	var batchYield time.Duration
-	if !postgres {
-		batchYield = defaultSQLiteBatchYield
+	if d == nil {
+		d = sqliteDialectInstance
 	}
 	return &compactor{
-		sqlDB:      sqlDB,
-		postgres:   postgres,
-		interval:   interval,
-		batchYield: batchYield,
-		tableSet:   make(map[string]*tableState),
-		wakeCh:     make(chan struct{}, 1),
+		dialect:  d,
+		interval: interval,
+		tableSet: make(map[string]maintainedTable),
+		wakeCh:   make(chan struct{}, 1),
 	}
 }
 
-func (c *compactor) Register(ts *tableState) {
-	if c == nil || ts == nil {
+func (c *compactor) Register(t maintainedTable) {
+	if c == nil || t == nil {
 		return
 	}
+	name := t.TableName()
 	c.mu.Lock()
-	if _, exists := c.tableSet[ts.tableName]; exists {
+	if _, exists := c.tableSet[name]; exists {
 		c.mu.Unlock()
 		return
 	}
-	c.tableSet[ts.tableName] = ts
-	c.tables = append(c.tables, ts)
-	hasRetention := ts.retention != nil
+	c.tableSet[name] = t
+	c.tables = append(c.tables, t)
+	hasRetention := t.HasRetention()
 	c.mu.Unlock()
 
 	if hasRetention && c.wakeCh != nil {
@@ -97,8 +101,8 @@ func (c *compactor) Unregister(tableName string) {
 		return
 	}
 	delete(c.tableSet, tableName)
-	for i, ts := range c.tables {
-		if ts.tableName == tableName {
+	for i, t := range c.tables {
+		if t.TableName() == tableName {
 			c.tables = append(c.tables[:i], c.tables[i+1:]...)
 			if c.cursor >= len(c.tables) {
 				c.cursor = 0
@@ -136,11 +140,8 @@ func (c *compactor) nextWakeDelay(now, nextCompaction time.Time) time.Duration {
 	earliest := nextCompaction
 
 	c.mu.Lock()
-	for _, ts := range c.tables {
-		if ts.retention == nil {
-			continue
-		}
-		if due := ts.retention.nextDue(now); due.Before(earliest) {
+	for _, t := range c.tables {
+		if due, ok := t.RetentionNextDue(now); ok && due.Before(earliest) {
 			earliest = due
 		}
 	}
@@ -190,58 +191,25 @@ func (c *compactor) runDueRetention(ctx context.Context, now time.Time) {
 	}
 
 	c.mu.Lock()
-	var dueTables []*tableState
-	for _, ts := range c.tables {
-		if ts.retention != nil && ts.retention.isDue(now) {
-			dueTables = append(dueTables, ts)
+	var dueTables []maintainedTable
+	for _, t := range c.tables {
+		if t.RetentionIsDue(now) {
+			dueTables = append(dueTables, t)
 		}
 	}
 	c.mu.Unlock()
 
-	for _, ts := range dueTables {
+	batchYield := c.dialect.BatchYield()
+	for _, t := range dueTables {
 		if ctx.Err() != nil {
 			return
 		}
-		purged := c.retainTable(ctx, ts, now)
-		if purged && c.batchYield > 0 {
-			if !sleepContext(ctx, c.batchYield) {
+		if purged := t.RunRetention(ctx, now); purged && batchYield > 0 {
+			if !sleepContext(ctx, batchYield) {
 				return
 			}
 		}
 	}
-}
-
-func (c *compactor) retainTable(ctx context.Context, ts *tableState, now time.Time) bool {
-	if ts == nil || ts.retention == nil {
-		return false
-	}
-
-	if c.postgres && c.sqlDB != nil {
-		acquired, release, err := c.tryPostgresAdvisoryLock(ctx, "retention:"+ts.tableName)
-		if err != nil {
-			if ctx.Err() == nil {
-				klog.V(4).Infof("retention advisory lock error for %q: %v", ts.tableName, err)
-			}
-			return false
-		}
-		if !acquired {
-			return false
-		}
-		defer release()
-	}
-
-	purgedRows, _, err := runRetentionPass(ctx, ts, now)
-	if err != nil {
-		if ctx.Err() == nil {
-			klog.Errorf("failed to run retention for %q: %v", ts.tableName, err)
-		}
-		return false
-	}
-	if purgedRows > 0 {
-		klog.Infof("retention purged %q: %d revisions", ts.tableName, purgedRows)
-		return true
-	}
-	return false
 }
 
 // RunOnce executes one round-robin pass over all registered tables, compacting
@@ -257,7 +225,7 @@ func (c *compactor) RunOnce(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
-	snapshot := make([]*tableState, n)
+	snapshot := make([]maintainedTable, n)
 	start := c.cursor % n
 	for i := range n {
 		snapshot[i] = c.tables[(start+i)%n]
@@ -265,106 +233,20 @@ func (c *compactor) RunOnce(ctx context.Context) {
 	c.cursor = (start + 1) % n
 	c.mu.Unlock()
 
-	for _, ts := range snapshot {
+	batchYield := c.dialect.BatchYield()
+	for _, t := range snapshot {
 		if ctx.Err() != nil {
 			return
 		}
-		if ts.dirty.Load() == compactionClean {
+		if !t.NeedsCompaction() {
 			continue
 		}
-		if compacted := c.compactTable(ctx, ts); compacted && c.batchYield > 0 {
-			if !sleepContext(ctx, c.batchYield) {
+		if compacted := t.CompactStep(ctx); compacted && batchYield > 0 {
+			if !sleepContext(ctx, batchYield) {
 				return
 			}
 		}
 	}
-}
-
-func (c *compactor) compactTable(ctx context.Context, ts *tableState) bool {
-	// Atomically claim the current dirty phase before running compaction so any
-	// concurrent write arriving during compaction bumps dirty back to compactionNeedsWatermark.
-	var updateWatermark bool
-	switch {
-	case ts.dirty.CompareAndSwap(compactionNeedsWatermark, compactionNeedsCompact):
-		updateWatermark = true
-	case ts.dirty.CompareAndSwap(compactionNeedsCompact, compactionClean):
-		updateWatermark = false
-	default:
-		return false
-	}
-
-	restoreDirty := func() {
-		if updateWatermark {
-			ts.dirty.Store(compactionNeedsWatermark)
-		} else {
-			ts.dirty.CompareAndSwap(compactionClean, compactionNeedsCompact)
-		}
-	}
-
-	var unlock func()
-	if c.postgres && c.sqlDB != nil {
-		acquired, release, err := c.tryPostgresAdvisoryLock(ctx, ts.tableName)
-		if err != nil {
-			if ctx.Err() == nil {
-				klog.V(4).Infof("compactor advisory lock error for %q: %v", ts.tableName, err)
-				restoreDirty()
-			}
-			return false
-		}
-		if !acquired {
-			// Another replica is currently compacting this table.
-			restoreDirty()
-			return false
-		}
-		unlock = release
-		defer unlock()
-	}
-
-	count, err := ts.db.compactWithOptions(ctx, c.batchYield, updateWatermark)
-	if err != nil {
-		if ctx.Err() == nil {
-			klog.Errorf("failed to compact %q: %v", ts.tableName, err)
-			restoreDirty()
-		}
-		return false
-	}
-	if count > 0 {
-		klog.Infof("compacted %q: %d records", ts.tableName, count)
-	}
-	return true
-}
-
-func advisoryLockKey(tableName string) int64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte("arkin:compact:"))
-	_, _ = h.Write([]byte(tableName))
-	return int64(h.Sum64())
-}
-
-func (c *compactor) tryPostgresAdvisoryLock(ctx context.Context, tableName string) (bool, func(), error) {
-	conn, err := c.sqlDB.Conn(ctx)
-	if err != nil {
-		return false, nil, err
-	}
-
-	key := advisoryLockKey(tableName)
-	var acquired bool
-	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", key).Scan(&acquired); err != nil {
-		_ = conn.Close()
-		return false, nil, err
-	}
-	if !acquired {
-		_ = conn.Close()
-		return false, nil, nil
-	}
-
-	release := func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock($1)", key)
-		_ = conn.Close()
-	}
-	return true, release, nil
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

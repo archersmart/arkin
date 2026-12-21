@@ -5,22 +5,16 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/archersmart/arkin/pkg/db/glogrus"
-	"github.com/archersmart/arkin/pkg/db/statements"
 	"github.com/archersmart/arkin/pkg/strategy"
 	"github.com/archersmart/arkin/pkg/types"
-	"github.com/glebarez/sqlite"
 	"github.com/sirupsen/logrus"
-	pgdriver "gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -84,7 +78,7 @@ type Factory struct {
 	readSQLDB        *sql.DB
 	schema           *runtime.Scheme
 	migrationTimeout time.Duration
-	postgres         bool
+	dialect          dialect
 	listener         *Listener
 	compactor        *compactor
 	originID         string
@@ -96,7 +90,7 @@ type Factory struct {
 	compactionReady bool
 
 	tablesMu sync.Mutex
-	tables   map[string]*tableState
+	tables   map[string]*tableEngine
 
 	closeOnce sync.Once
 }
@@ -109,150 +103,6 @@ func generateOriginID() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
-func isSQLiteMemoryDSN(rawDSN string) bool {
-	trimmed := strings.TrimSpace(rawDSN)
-	if trimmed == "" || trimmed == ":memory:" {
-		return true
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "file::memory:") {
-		return true
-	}
-	if _, query, ok := strings.Cut(trimmed, "?"); ok {
-		vals, err := url.ParseQuery(query)
-		if err == nil {
-			for _, m := range vals["mode"] {
-				if strings.EqualFold(m, "memory") {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func validateSQLiteSynchronous(raw string) (string, error) {
-	trimmed := strings.ToUpper(strings.TrimSpace(raw))
-	switch trimmed {
-	case "", "NORMAL", "FULL", "EXTRA", "1", "2", "3":
-		return trimmed, nil
-	default:
-		return "", fmt.Errorf("invalid or unsafe SQLite synchronous mode %q (supported: NORMAL, FULL, EXTRA)", raw)
-	}
-}
-
-func sqliteDSNHasPragma(rawDSN, pragmaName string) bool {
-	_, queryPart, hasQuery := strings.Cut(rawDSN, "?")
-	if !hasQuery {
-		return false
-	}
-	params, err := url.ParseQuery(queryPart)
-	if err != nil {
-		return false
-	}
-	lowerName := strings.ToLower(pragmaName)
-	for _, p := range params["_pragma"] {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), lowerName) {
-			return true
-		}
-	}
-	return false
-}
-
-func sqliteWriterDSN(rawDSN string) string {
-	if strings.TrimSpace(rawDSN) == "" {
-		return rawDSN
-	}
-	pathPart, queryPart, hasQuery := strings.Cut(rawDSN, "?")
-	params := url.Values{}
-	if hasQuery {
-		if parsed, err := url.ParseQuery(queryPart); err == nil {
-			params = parsed
-		}
-	}
-	// Default write transactions to BEGIN IMMEDIATE so concurrent writers never
-	// fail immediately with SQLITE_BUSY during a deferred lock upgrade.
-	if !params.Has("_txlock") {
-		params.Set("_txlock", "immediate")
-	}
-	return pathPart + "?" + params.Encode()
-}
-
-func sqliteReaderDSN(rawDSN string, pragmas SQLitePragmas) string {
-	pathPart, queryPart, hasQuery := strings.Cut(rawDSN, "?")
-	params := url.Values{}
-	if hasQuery {
-		if parsed, err := url.ParseQuery(queryPart); err == nil {
-			params = parsed
-		}
-	}
-	// Avoid write-oriented mode or txlock parameters if caller passed them.
-	if modes := params["mode"]; len(modes) > 0 {
-		params.Set("mode", "ro")
-	}
-	params.Del("_txlock")
-	params.Add("_pragma", "query_only(ON)")
-	if pragmas.BusyTimeout > 0 {
-		params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", pragmas.BusyTimeout.Milliseconds()))
-	}
-	if pragmas.CacheSizeKB != 0 {
-		params.Add("_pragma", fmt.Sprintf("cache_size(%d)", pragmas.CacheSizeKB))
-	}
-	if pragmas.TempStoreMemory {
-		params.Add("_pragma", "temp_store(MEMORY)")
-	}
-	return pathPart + "?" + params.Encode()
-}
-
-func configureSQLiteWriter(sqlDB *sql.DB, isMemory bool, rawDSN string, pragmas SQLitePragmas, pragmasExplicit bool, syncMode string) (walActive bool) {
-	sqlDB.SetConnMaxLifetime(0)
-	sqlDB.SetMaxIdleConns(1)
-	sqlDB.SetMaxOpenConns(1)
-
-	if pragmas.BusyTimeout > 0 && (pragmasExplicit || !sqliteDSNHasPragma(rawDSN, "busy_timeout")) {
-		_, _ = sqlDB.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", pragmas.BusyTimeout.Milliseconds()))
-	}
-	if pragmas.CacheSizeKB != 0 {
-		_, _ = sqlDB.Exec(fmt.Sprintf("PRAGMA cache_size = %d", pragmas.CacheSizeKB))
-	}
-	if pragmas.TempStoreMemory {
-		_, _ = sqlDB.Exec("PRAGMA temp_store = MEMORY")
-	}
-	if syncMode != "" {
-		_, _ = sqlDB.Exec("PRAGMA synchronous = " + syncMode)
-	}
-
-	if isMemory {
-		return false
-	}
-
-	var journalMode string
-	if err := sqlDB.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err == nil {
-		if !strings.EqualFold(journalMode, "wal") {
-			_ = sqlDB.QueryRow("PRAGMA journal_mode = WAL").Scan(&journalMode)
-		}
-		walActive = strings.EqualFold(journalMode, "wal")
-	}
-	return walActive
-}
-
-func openSQLiteReaderPool(rawDSN string, poolSize int, pragmas SQLitePragmas) (*sql.DB, error) {
-	readerDSN := sqliteReaderDSN(rawDSN, pragmas)
-	readDB, err := sql.Open("sqlite", readerDSN)
-	if err != nil {
-		return nil, err
-	}
-	readDB.SetConnMaxLifetime(0)
-	readDB.SetMaxOpenConns(poolSize)
-	readDB.SetMaxIdleConns(poolSize)
-
-	if err := readDB.Ping(); err != nil {
-		_ = readDB.Close()
-		return nil, err
-	}
-	return readDB, nil
-}
-
 func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Factory, error) {
 	cfg := defaultFactoryOptions()
 	for _, opt := range opts {
@@ -261,89 +111,33 @@ func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Fac
 		}
 	}
 
+	d, err := dialectForDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	originID := generateOriginID()
+	pools, err := d.OpenPools(dsn, originID, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	f := &Factory{
+		DB:         pools.gormDB,
+		SQLDB:      pools.writerDB,
+		readSQLDB:  pools.readerDB,
 		schema:     schema,
-		originID:   generateOriginID(),
+		dialect:    d,
+		listener:   pools.listener,
+		originID:   originID,
 		opts:       cfg,
-		tables:     make(map[string]*tableState),
+		tables:     make(map[string]*tableEngine),
 		writerWait: &poolWaitTracker{},
 		readerWait: &poolWaitTracker{},
 	}
 
-	var (
-		gdb                    gorm.Dialector
-		postgres               bool
-		skipDefaultTransaction bool
-		sqliteRawDSN           string
-		sqliteSyncMode         string
-	)
-	switch {
-	case strings.HasPrefix(dsn, "sqlite://"):
-		var err error
-		sqliteSyncMode, err = validateSQLiteSynchronous(cfg.sqlitePragmas.Synchronous)
-		if err != nil {
-			return nil, err
-		}
-		// One process, so the in process broadcast already covers every write.
-		skipDefaultTransaction = true
-		sqliteRawDSN = strings.TrimPrefix(dsn, "sqlite://")
-		gdb = sqlite.Open(sqliteWriterDSN(sqliteRawDSN))
-	case strings.HasPrefix(dsn, "postgresql://"):
-		dsn = strings.Replace(dsn, "postgresql://", "postgres://", 1)
-		fallthrough
-	case strings.HasPrefix(dsn, "postgres://"):
-		gdb = pgdriver.Open(dsn)
-		postgres = true
-	default:
-		return nil, fmt.Errorf("unsupported database: %s", dsn)
-	}
-	db, err := gorm.Open(gdb, &gorm.Config{
-		SkipDefaultTransaction: skipDefaultTransaction,
-		Logger: glogrus.New(glogrus.Config{
-			SlowThreshold:             200 * time.Millisecond,
-			IgnoreRecordNotFoundError: true,
-			LogSQL:                    true,
-		}),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, err
-	}
-	readSQLDB := sqlDB
-	if postgres {
-		sqlDB.SetConnMaxLifetime(maxConnLifetime)
-		sqlDB.SetMaxIdleConns(maxIdleConnections)
-		sqlDB.SetMaxOpenConns(maxConnections)
-	} else {
-		isMem := isSQLiteMemoryDSN(sqliteRawDSN)
-		walActive := configureSQLiteWriter(sqlDB, isMem, sqliteRawDSN, cfg.sqlitePragmas, cfg.sqlitePragmasSet, sqliteSyncMode)
-		if !isMem && walActive && !cfg.disableReaderPool {
-			if rdb, err := openSQLiteReaderPool(sqliteRawDSN, cfg.readerPoolSize, cfg.sqlitePragmas); err == nil {
-				readSQLDB = rdb
-			} else {
-				logrus.Warnf("Failed to open SQLite WAL reader pool, falling back to writer pool: %v", err)
-			}
-		}
-	}
-	f.DB = db
-	f.SQLDB = sqlDB
-	f.readSQLDB = readSQLDB
-	f.postgres = postgres
-
-	if postgres && !notifyDisabled {
-		// One connection of its own, outside the pool, reconnecting by itself. A
-		// database that is not reachable yet is not an error, because watches poll
-		// until it answers.
-		f.listener = NewListenerWithOrigin(dsn, f.originID)
-		f.listener.Start()
-	}
-
 	if !cfg.disableCompaction {
-		f.compactor = newCompactor(sqlDB, postgres, cfg.compactionInterval)
+		f.compactor = newCompactor(d, cfg.compactionInterval)
 		f.compactor.Start()
 	}
 
@@ -358,17 +152,17 @@ func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Fac
 // do, because the watches are already on the short poll.
 func (f *Factory) Refresh() {
 	f.tablesMu.Lock()
-	tables := make([]*tableState, 0, len(f.tables))
-	for _, ts := range f.tables {
-		if !ts.closed {
-			tables = append(tables, ts)
+	tables := make([]*tableEngine, 0, len(f.tables))
+	for _, te := range f.tables {
+		if !te.closed {
+			tables = append(tables, te)
 		}
 	}
 	f.tablesMu.Unlock()
 
-	for _, ts := range tables {
-		ts.invalidateCache()
-		ts.syncFromDB(context.Background())
+	for _, te := range tables {
+		te.InvalidateCache()
+		te.syncFromDB(context.Background())
 	}
 	if f.listener != nil {
 		f.listener.broadcastAll()
@@ -385,19 +179,19 @@ func (f *Factory) Invalidate(kind string) {
 	}
 
 	f.tablesMu.Lock()
-	var targets []*tableState
-	for _, ts := range f.tables {
-		if ts.closed {
+	var targets []*tableEngine
+	for _, te := range f.tables {
+		if te.closed {
 			continue
 		}
-		if normalizeKindName(ts.tableName) == norm || normalizeKindName(ts.gvkKind) == norm {
-			targets = append(targets, ts)
+		if normalizeKindName(te.TableName()) == norm || normalizeKindName(te.GVKKind()) == norm {
+			targets = append(targets, te)
 		}
 	}
 	f.tablesMu.Unlock()
 
-	for _, ts := range targets {
-		ts.invalidateCache()
+	for _, te := range targets {
+		te.InvalidateCache()
 	}
 }
 
@@ -405,16 +199,16 @@ func (f *Factory) Invalidate(kind string) {
 // subsequent reads reload cleanly from the database.
 func (f *Factory) InvalidateAll() {
 	f.tablesMu.Lock()
-	targets := make([]*tableState, 0, len(f.tables))
-	for _, ts := range f.tables {
-		if !ts.closed {
-			targets = append(targets, ts)
+	targets := make([]*tableEngine, 0, len(f.tables))
+	for _, te := range f.tables {
+		if !te.closed {
+			targets = append(targets, te)
 		}
 	}
 	f.tablesMu.Unlock()
 
-	for _, ts := range targets {
-		ts.invalidateCache()
+	for _, te := range targets {
+		te.InvalidateCache()
 	}
 }
 
@@ -430,17 +224,16 @@ func (f *Factory) Close() {
 		}
 
 		f.tablesMu.Lock()
-		tables := make([]*tableState, 0, len(f.tables))
-		for k, ts := range f.tables {
-			ts.closed = true
-			tables = append(tables, ts)
+		tables := make([]*tableEngine, 0, len(f.tables))
+		for k, te := range f.tables {
+			te.closed = true
+			tables = append(tables, te)
 			delete(f.tables, k)
 		}
 		f.tablesMu.Unlock()
 
-		for _, ts := range tables {
-			ts.stopPeerSync()
-			ts.db.closeStmts()
+		for _, te := range tables {
+			te.Close()
 		}
 
 		if f.readSQLDB != nil && f.readSQLDB != f.SQLDB {
@@ -479,34 +272,28 @@ func (f *Factory) ensureCompactionTable(ctx context.Context) error {
 	if f.compactionReady {
 		return nil
 	}
-	if _, err := f.SQLDB.ExecContext(ctx, statements.CreateCompactionTableSQL(f.postgres)); err != nil {
+	if err := f.dialect.EnsureCompactionTable(ctx, f.SQLDB); err != nil {
 		return err
-	}
-	if f.postgres {
-		if err := ensurePostgresColumnBigIntOnDB(ctx, f.SQLDB, "compaction", "id"); err != nil {
-			return err
-		}
 	}
 	f.compactionReady = true
 	return nil
 }
 
-func (f *Factory) releaseTableState(ts *tableState) {
+func (f *Factory) releaseTableEngine(te *tableEngine) {
 	f.tablesMu.Lock()
-	ts.refCount--
-	shouldClose := ts.refCount <= 0 && !ts.closed
+	te.refCount--
+	shouldClose := te.refCount <= 0 && !te.closed
 	if shouldClose {
-		ts.closed = true
-		delete(f.tables, ts.tableName)
+		te.closed = true
+		delete(f.tables, te.TableName())
 	}
 	f.tablesMu.Unlock()
 
 	if shouldClose {
 		if f.compactor != nil {
-			f.compactor.Unregister(ts.tableName)
+			f.compactor.Unregister(te.TableName())
 		}
-		ts.stopPeerSync()
-		ts.db.closeStmts()
+		te.Close()
 	}
 }
 
@@ -538,68 +325,57 @@ func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, er
 	}
 
 	f.tablesMu.Lock()
-	if ts, ok := f.tables[tableName]; ok && !ts.closed {
-		ts.refCount++
+	if te, ok := f.tables[tableName]; ok && !te.closed {
+		te.refCount++
 		f.tablesMu.Unlock()
-		return newStrategyHandle(ts, objTemplate, objListTemplate, f.schema, namespaceScoped, func() {
-			f.releaseTableState(ts)
+		return newStrategyHandle(te, f.schema, func() {
+			f.releaseTableEngine(te)
 		}), nil
 	}
 
-	ts, err := newTableState(ctx, tableStateConfig{
-		sqlDB:           f.SQLDB,
-		readSQLDB:       f.readSQLDB,
-		gvk:             gvk,
-		objTemplate:     objTemplate,
-		tableName:       tableName,
-		fieldNames:      fieldNames,
-		indexFields:     indexFields,
-		clusterScoped:   !namespaceScoped,
-		postgres:        f.postgres,
-		listener:        f.listener,
-		originID:        f.originID,
-		ringSize:        f.opts.watchRingSize,
-		compactionReady: true,
+	var retPolicy *RetentionPolicy
+	if p, ok := f.retentionPolicyFor(tableName, gvk.Kind); ok {
+		retPolicy = &p
+	}
+
+	te, err := newTableEngine(ctx, tableEngineConfig{
+		sqlDB:                    f.SQLDB,
+		readSQLDB:                f.readSQLDB,
+		gvk:                      gvk,
+		objTemplate:              objTemplate,
+		objListTemplate:          objListTemplate,
+		tableName:                tableName,
+		fieldNames:               fieldNames,
+		indexFields:              indexFields,
+		fieldIndexSpecs:          f.fieldIndexesFor(tableName, gvk.Kind),
+		clusterScoped:            !namespaceScoped,
+		dialect:                  f.dialect,
+		listener:                 f.listener,
+		originID:                 f.originID,
+		ringSize:                 f.opts.watchRingSize,
+		compactionReady:          true,
+		metrics:                  f.opts.metrics,
+		slowQueryThreshold:       f.opts.slowQueryThreshold,
+		writerWait:               f.writerWait,
+		readerWait:               f.readerWait,
+		readCacheEnabled:         f.opts.readCache.enabledFor(tableName, gvk.Kind),
+		readCacheMaxEntries:      f.opts.readCache.MaxEntriesPerKind,
+		retentionPolicy:          retPolicy,
+		retentionDefaultInterval: f.opts.compactionInterval,
 	})
 	if err != nil {
 		f.tablesMu.Unlock()
 		return nil, err
 	}
-	ts.metrics = f.opts.metrics
-	ts.db.metrics = f.opts.metrics
-	ts.db.slowQueryThreshold = f.opts.slowQueryThreshold
-	ts.db.writerWait = f.writerWait
-	ts.db.readerWait = f.readerWait
-	if f.opts.readCache.enabledFor(tableName, gvk.Kind) {
-		ts.cache = newReadCache(f.opts.readCache.MaxEntriesPerKind)
-	}
-	if specs := f.fieldIndexesFor(tableName, gvk.Kind); len(specs) > 0 {
-		if err := ensureFieldIndexesOnDB(ctx, f.SQLDB, tableName, ts.db.extraFieldColumns, specs); err != nil {
-			ts.stopPeerSync()
-			ts.db.closeStmts()
-			f.tablesMu.Unlock()
-			return nil, err
-		}
-	}
-	if policy, ok := f.retentionPolicyFor(tableName, gvk.Kind); ok {
-		rs, err := newRetentionState(policy, ts.db.extraFieldColumns, f.opts.compactionInterval)
-		if err != nil {
-			ts.stopPeerSync()
-			ts.db.closeStmts()
-			f.tablesMu.Unlock()
-			return nil, err
-		}
-		ts.retention = rs
-	}
-	ts.refCount = 1
-	f.tables[tableName] = ts
+	te.refCount = 1
+	f.tables[tableName] = te
 	f.tablesMu.Unlock()
 
 	if f.compactor != nil {
-		f.compactor.Register(ts)
+		f.compactor.Register(te)
 	}
 
-	return newStrategyHandle(ts, objTemplate, objListTemplate, f.schema, namespaceScoped, func() {
-		f.releaseTableState(ts)
+	return newStrategyHandle(te, f.schema, func() {
+		f.releaseTableEngine(te)
 	}), nil
 }

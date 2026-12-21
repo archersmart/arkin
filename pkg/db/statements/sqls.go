@@ -39,7 +39,7 @@ func (s *Statements) GetSQL() string { return s.statements["get.sql"] }
 func (s *Statements) GetByNameSQL() string { return s.statements["getbyname.sql"] }
 
 func (s *Statements) CheckColumnSQL(name string) string {
-	name = strings.ReplaceAll(name, ".", "_")
+	name = NormalizeColumnName(name)
 	return strings.Replace(
 		strings.Replace(s.statements["checkcolumn.sql"], "new_column", name, 1),
 		// Some databases transform the column name to lowercase. Check that too.
@@ -49,14 +49,14 @@ func (s *Statements) CheckColumnSQL(name string) string {
 }
 
 func (s *Statements) AddColumnSQL(name string) string {
-	return strings.Replace(s.statements["addcolumn.sql"], "new_column", strings.ReplaceAll(name, ".", "_"), 1)
+	return strings.Replace(s.statements["addcolumn.sql"], "new_column", NormalizeColumnName(name), 1)
 }
 
 func (s *Statements) AddFieldsIndexSQL(fields []string) string {
 	var fieldsToIndex string
 	for _, f := range fields {
 		if f != "" {
-			fieldsToIndex += fmt.Sprintf(", %s", strings.ReplaceAll(f, ".", "_"))
+			fieldsToIndex += fmt.Sprintf(", %s", NormalizeColumnName(f))
 		}
 	}
 
@@ -108,10 +108,6 @@ func (s *Statements) UpdateCompactionSQL() string { return s.statements["updatec
 func (s *Statements) CompactSQL() string { return s.statements["compact.sql"] }
 
 func (s *Statements) CompactStripSQL() string { return s.statements["compactstrip.sql"] }
-
-func (s *Statements) listSQL() string { return s.statements["list.sql"] }
-
-func (s *Statements) listAfterSQL() string { return s.statements["listafter.sql"] }
 
 func (s *Statements) TableLockSQL() string {
 	if s.postgres {
