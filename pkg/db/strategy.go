@@ -9,10 +9,12 @@ import (
 	"iter"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	dberrors "github.com/archersmart/arkin/pkg/db/errors"
 	"github.com/archersmart/arkin/pkg/db/statements"
 	kotel "github.com/archersmart/arkin/pkg/otel"
 	"github.com/archersmart/arkin/pkg/strategy"
@@ -52,11 +54,15 @@ var (
 
 type tableState struct {
 	tableName   string
+	gvkKind     string
 	db          db
 	gvkStr      string
 	postgres    bool
 	objTemplate types.Object
 	ring        *watchRing
+	cache       *readCache
+	retention   *retentionState
+	metrics     MetricsRecorder
 
 	broadcastLock sync.Mutex
 	broadcast     chan struct{}
@@ -151,6 +157,7 @@ func (ts *tableState) syncFromDB(ctx context.Context) {
 	meta, records, err := ts.db.list(ctx, nil, nil, since, true, 0, 0, nil)
 	if err != nil {
 		if apierrors.IsResourceExpired(err) {
+			ts.invalidateCache()
 			if latestMeta, metaErr := ts.db.getTableMeta(ctx); metaErr == nil {
 				ts.ring.Reset(latestMeta.ListID)
 			} else {
@@ -163,6 +170,7 @@ func (ts *tableState) syncFromDB(ctx context.Context) {
 
 	if len(records) == 0 {
 		if meta.ListID > since {
+			ts.invalidateCache()
 			ts.ring.PushSynced(since, nil, meta.ListID)
 		}
 		ts.broadcastChange()
@@ -174,6 +182,7 @@ func (ts *tableState) syncFromDB(ctx context.Context) {
 		ev, decErr := ts.decodeRecord(rec)
 		if decErr != nil {
 			// Reset ring so watchers fall back to DB and observe the error directly.
+			ts.invalidateCache()
 			ts.ring.Reset(meta.ListID)
 			ts.broadcastChange()
 			return
@@ -186,6 +195,7 @@ func (ts *tableState) syncFromDB(ctx context.Context) {
 		})
 	}
 
+	ts.invalidateCache()
 	ts.ring.PushSynced(since, entries, meta.ListID)
 	ts.markDirty()
 	ts.broadcastChange()
@@ -217,6 +227,75 @@ func (ts *tableState) waitChange() <-chan struct{} {
 
 func (ts *tableState) markDirty() {
 	ts.dirty.Store(2)
+}
+
+func (ts *tableState) incReadCacheHit() {
+	if ts != nil && ts.metrics != nil {
+		ts.metrics.IncReadCacheHit(ts.tableName)
+	}
+}
+
+func (ts *tableState) incReadCacheMiss() {
+	if ts != nil && ts.metrics != nil {
+		ts.metrics.IncReadCacheMiss(ts.tableName)
+	}
+}
+
+func (ts *tableState) incWatchFanoutEvent(count int64) {
+	if ts != nil && ts.metrics != nil {
+		ts.metrics.IncWatchFanoutEvent(ts.tableName, count)
+	}
+}
+
+func (ts *tableState) incWatchDBFallback() {
+	if ts != nil && ts.metrics != nil {
+		ts.metrics.IncWatchDBFallback(ts.tableName)
+	}
+}
+
+func (ts *tableState) invalidateCache() {
+	if ts != nil && ts.cache != nil {
+		ts.cache.Invalidate()
+	}
+}
+
+func (ts *tableState) ensureCacheLoaded(ctx context.Context) (loadedFromDB bool, err error) {
+	if ts == nil || ts.cache == nil {
+		return false, nil
+	}
+	if ts.cache.isLoaded() {
+		return false, nil
+	}
+
+	ts.writeMu.Lock()
+	defer ts.writeMu.Unlock()
+
+	if ts.cache.isLoaded() {
+		return false, nil
+	}
+
+	gen := ts.cache.gen.Load()
+	meta, records, err := ts.db.list(ctx, nil, nil, 0, false, 0, 0, nil)
+	if err != nil {
+		return true, err
+	}
+
+	items := make([]cacheEntry, 0, len(records))
+	for _, rec := range records {
+		obj := ts.newObj()
+		if err := rec.Unmarshal(obj); err != nil {
+			return true, err
+		}
+		items = append(items, cacheEntry{
+			rev:       rec.id,
+			namespace: rec.namespace,
+			name:      rec.name,
+			obj:       obj,
+		})
+	}
+
+	ts.cache.LoadSnapshot(gen, meta.ListID, items)
+	return true, nil
 }
 
 type Strategy struct {
@@ -298,6 +377,7 @@ func newTableState(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 
 	ts := &tableState{
 		tableName:   tableName,
+		gvkKind:     gvk.Kind,
 		db:          newDB,
 		gvkStr:      gvk.String(),
 		postgres:    postgres,
@@ -446,6 +526,9 @@ func (s *Strategy) Create(ctx context.Context, object types.Object) (types.Objec
 	result.SetResourceVersion(strconv.FormatInt(id, 10))
 
 	if s.state != nil {
+		if s.state.cache != nil {
+			s.state.cache.ApplyWrite(id, result)
+		}
 		s.state.publish(id, result.GetNamespace(), result.GetName(), watch.Event{
 			Type:   watch.Added,
 			Object: result.DeepCopyObject(),
@@ -467,6 +550,42 @@ func (s *Strategy) Get(ctx context.Context, namespace, name string) (types.Objec
 		var span trace.Span
 		ctx, span = kotel.StartSpanIfParent(ctx, tracer, "dbStrategyGet", trace.WithAttributes(attrs...))
 		defer span.End()
+	}
+
+	if s.state != nil && s.state.cache != nil {
+		loadedFromDB, err := s.state.ensureCacheLoaded(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if loadedFromDB {
+			s.state.incReadCacheMiss()
+		}
+		cachedObj, found, authoritative := s.state.cache.Get(namespace, name, s.state.db.clusterScoped)
+		if found {
+			if !loadedFromDB {
+				s.state.incReadCacheHit()
+			}
+			return cachedObj.DeepCopyObject().(types.Object), nil
+		}
+		if authoritative {
+			if !loadedFromDB {
+				s.state.incReadCacheHit()
+			}
+			return nil, dberrors.NewNotFound(s.db.gvk, name)
+		}
+		if !loadedFromDB {
+			s.state.incReadCacheMiss()
+		}
+		rec, err := s.db.get(ctx, namespace, name)
+		if err != nil {
+			return nil, err
+		}
+		result := s.New()
+		if err := rec.Unmarshal(result); err != nil {
+			return nil, err
+		}
+		s.state.cache.PutBounded(rec.id, result)
+		return result, nil
 	}
 
 	rec, err := s.db.get(ctx, namespace, name)
@@ -562,6 +681,11 @@ func (s *Strategy) doUpdate(ctx context.Context, obj types.Object, updateGenerat
 		evType := watch.Modified
 		if isDelete {
 			evType = watch.Deleted
+			if s.state.cache != nil {
+				s.state.cache.ApplyDelete(id, obj.GetNamespace(), obj.GetName())
+			}
+		} else if s.state.cache != nil {
+			s.state.cache.ApplyWrite(id, obj)
 		}
 		s.state.publish(id, obj.GetNamespace(), obj.GetName(), watch.Event{
 			Type:   evType,
@@ -617,6 +741,14 @@ func (s *Strategy) List(ctx context.Context, namespace string, opts storage.List
 		return nil, err
 	}
 
+	if s.state != nil && s.state.cache != nil {
+		if res, served, err := s.tryListFromCache(ctx, namespace, opts); err != nil {
+			return nil, err
+		} else if served {
+			return res, nil
+		}
+	}
+
 	listResourceVersion, iter, err := newLister(ctx, &s.db, namespace, opts, false)
 	if err != nil {
 		return nil, err
@@ -649,6 +781,98 @@ func (s *Strategy) List(ctx context.Context, namespace string, opts storage.List
 
 	listResult.SetResourceVersion(listResourceVersion)
 	return listResult, meta.SetList(listResult, objs)
+}
+
+func (s *Strategy) tryListFromCache(ctx context.Context, namespace string, opts storage.ListOptions) (types.ObjectList, bool, error) {
+	var (
+		rev, contRev, contAfter int64
+		err                     error
+	)
+
+	if opts.ResourceVersion != "" {
+		rev, err = strconv.ParseInt(opts.ResourceVersion, 10, 64)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid resource version %q, failed to parse: %w", opts.ResourceVersion, err)
+		}
+	}
+
+	if opts.Predicate.Continue != "" {
+		cRevStr, cAfterStr, ok := strings.Cut(opts.Predicate.Continue, ":")
+		if !ok || cRevStr == "" || cAfterStr == "" {
+			return nil, false, fmt.Errorf("invalid continue token %q", opts.Predicate.Continue)
+		}
+		contRev, err = strconv.ParseInt(cRevStr, 10, 64)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid continue token %q, failed to parse revision: %w", opts.Predicate.Continue, err)
+		}
+		contAfter, err = strconv.ParseInt(cAfterStr, 10, 64)
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid continue token %q, failed to parse: %w", opts.Predicate.Continue, err)
+		}
+	}
+
+	// Historical List (rev > 0) ALWAYS bypasses Read Cache and queries DB directly
+	// for exact point-in-time snapshot semantics and 410 Gone watermark checks.
+	if rev > 0 {
+		s.state.incReadCacheMiss()
+		return nil, false, nil
+	}
+
+	var (
+		entries      []cacheEntry
+		latestRev    int64
+		ok           bool
+		loadedFromDB bool
+	)
+
+	if opts.Predicate.Continue != "" {
+		entries, latestRev, ok = s.state.cache.ListSnapshot(namespace, getName(opts), contRev, contAfter)
+		if !ok {
+			s.state.incReadCacheMiss()
+			return nil, false, nil
+		}
+		s.state.incReadCacheHit()
+	} else {
+		loadedFromDB, err = s.state.ensureCacheLoaded(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		entries, latestRev, ok = s.state.cache.ListSnapshot(namespace, getName(opts), 0, 0)
+		if !ok {
+			if !loadedFromDB {
+				s.state.incReadCacheMiss()
+			}
+			return nil, false, nil
+		}
+		if loadedFromDB {
+			s.state.incReadCacheMiss()
+		} else {
+			s.state.incReadCacheHit()
+		}
+	}
+
+	listResourceVersion := strconv.FormatInt(latestRev, 10)
+	listResult := s.NewList()
+	var objs []runtime.Object
+
+	for _, entry := range entries {
+		match, err := opts.Predicate.Matches(entry.obj)
+		if err != nil {
+			return nil, false, err
+		}
+		if !match {
+			continue
+		}
+
+		if opts.Predicate.Limit > 0 && len(objs) >= int(opts.Predicate.Limit) {
+			listResult.SetContinue(listResourceVersion + ":" + objs[len(objs)-1].(types.Object).GetResourceVersion())
+			break
+		}
+		objs = append(objs, entry.obj.DeepCopyObject())
+	}
+
+	listResult.SetResourceVersion(listResourceVersion)
+	return listResult, true, meta.SetList(listResult, objs)
 }
 
 func (s *Strategy) NewList() types.ObjectList {
@@ -852,6 +1076,7 @@ func (s *Strategy) streamWatch(ctx context.Context, namespace string, opts stora
 					if !sendWatchEvent(ctx, ch, ev) {
 						return
 					}
+					s.state.incWatchFanoutEvent(1)
 				}
 				cursor = headRev
 				if len(entries) > 0 {
@@ -870,6 +1095,7 @@ func (s *Strategy) streamWatch(ctx context.Context, namespace string, opts stora
 		forceDBSync = false
 
 		// Slow-consumer fallback or Postgres safety-net poll: query DB listafter.
+		s.state.incWatchDBFallback()
 		opts.ResourceVersion = strconv.FormatInt(cursor, 10)
 		newResourceVersion, dbLister, err := newLister(ctx, &s.db, namespace, opts, true)
 		if err != nil {

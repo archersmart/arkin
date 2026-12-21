@@ -26,6 +26,7 @@ type compactor struct {
 	tableSet map[string]*tableState
 	cursor   int
 
+	wakeCh    chan struct{}
 	cancel    context.CancelFunc
 	done      chan struct{}
 	startOnce sync.Once
@@ -46,6 +47,7 @@ func newCompactor(sqlDB *sql.DB, postgres bool, interval time.Duration) *compact
 		interval:   interval,
 		batchYield: batchYield,
 		tableSet:   make(map[string]*tableState),
+		wakeCh:     make(chan struct{}, 1),
 	}
 }
 
@@ -54,12 +56,21 @@ func (c *compactor) Register(ts *tableState) {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if _, exists := c.tableSet[ts.tableName]; exists {
+		c.mu.Unlock()
 		return
 	}
 	c.tableSet[ts.tableName] = ts
 	c.tables = append(c.tables, ts)
+	hasRetention := ts.retention != nil
+	c.mu.Unlock()
+
+	if hasRetention && c.wakeCh != nil {
+		select {
+		case c.wakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (c *compactor) Unregister(tableName string) {
@@ -107,21 +118,116 @@ func (c *compactor) Close() {
 	})
 }
 
+func (c *compactor) nextWakeDelay(now, nextCompaction time.Time) time.Duration {
+	earliest := nextCompaction
+
+	c.mu.Lock()
+	for _, ts := range c.tables {
+		if ts.retention == nil {
+			continue
+		}
+		if due := ts.retention.nextDue(now); due.Before(earliest) {
+			earliest = due
+		}
+	}
+	c.mu.Unlock()
+
+	delay := earliest.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	return delay
+}
+
 func (c *compactor) run(ctx context.Context) {
 	defer close(c.done)
 
-	timer := time.NewTimer(c.interval)
+	nextCompaction := time.Now().Add(c.interval)
+	timer := time.NewTimer(c.nextWakeDelay(time.Now(), nextCompaction))
 	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(c.nextWakeDelay(time.Now(), nextCompaction))
 		case <-timer.C:
-			c.RunOnce(ctx)
-			timer.Reset(c.interval)
+			now := time.Now()
+			if !now.Before(nextCompaction) {
+				c.RunOnce(ctx)
+				nextCompaction = time.Now().Add(c.interval)
+			}
+			c.runDueRetention(ctx, time.Now())
+			timer.Reset(c.nextWakeDelay(time.Now(), nextCompaction))
 		}
 	}
+}
+
+func (c *compactor) runDueRetention(ctx context.Context, now time.Time) {
+	if c == nil {
+		return
+	}
+
+	c.mu.Lock()
+	var dueTables []*tableState
+	for _, ts := range c.tables {
+		if ts.retention != nil && ts.retention.isDue(now) {
+			dueTables = append(dueTables, ts)
+		}
+	}
+	c.mu.Unlock()
+
+	for _, ts := range dueTables {
+		if ctx.Err() != nil {
+			return
+		}
+		purged := c.retainTable(ctx, ts, now)
+		if purged && c.batchYield > 0 {
+			if !sleepContext(ctx, c.batchYield) {
+				return
+			}
+		}
+	}
+}
+
+func (c *compactor) retainTable(ctx context.Context, ts *tableState, now time.Time) bool {
+	if ts == nil || ts.retention == nil {
+		return false
+	}
+
+	if c.postgres && c.sqlDB != nil {
+		acquired, release, err := c.tryPostgresAdvisoryLock(ctx, "retention:"+ts.tableName)
+		if err != nil {
+			if ctx.Err() == nil {
+				klog.V(4).Infof("retention advisory lock error for %q: %v", ts.tableName, err)
+			}
+			return false
+		}
+		if !acquired {
+			return false
+		}
+		defer release()
+	}
+
+	purgedRows, _, err := runRetentionPass(ctx, ts, now)
+	if err != nil {
+		if ctx.Err() == nil {
+			klog.Errorf("failed to run retention for %q: %v", ts.tableName, err)
+		}
+		return false
+	}
+	if purgedRows > 0 {
+		klog.Infof("retention purged %q: %d records", ts.tableName, purgedRows)
+		return true
+	}
+	return false
 }
 
 // RunOnce executes one round-robin pass over all registered tables, compacting

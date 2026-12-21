@@ -16,6 +16,10 @@ type factoryOptions struct {
 	watchRingSize      int
 	compactionInterval time.Duration
 	disableCompaction  bool
+	metrics            MetricsRecorder
+	readCache          ReadCacheOptions
+	fieldIndexes       map[string][]FieldIndexSpec
+	retentionPolicies  map[string]RetentionPolicy
 }
 
 func defaultFactoryOptions() factoryOptions {
@@ -68,5 +72,54 @@ func WithCompactionInterval(d time.Duration) FactoryOption {
 func WithDisableCompaction() FactoryOption {
 	return func(o *factoryOptions) {
 		o.disableCompaction = true
+	}
+}
+
+// WithMetrics attaches an opt-in MetricsRecorder to the Factory.
+// Passing nil leaves metrics disabled with zero overhead.
+func WithMetrics(collector MetricsRecorder) FactoryOption {
+	return func(o *factoryOptions) {
+		o.metrics = collector
+	}
+}
+
+// WithReadCache configures the opt-in per-Kind write-through Read Cache (ADR-0002).
+// By default Read Cache is disabled so direct-SQL writes never observe stale state.
+func WithReadCache(opts ReadCacheOptions) FactoryOption {
+	cloned := cloneReadCacheOptions(opts)
+	return func(o *factoryOptions) {
+		o.readCache = cloned
+	}
+}
+
+// WithFieldIndexes registers declarative secondary / partial indexes for a
+// Resource Kind (matched case-insensitively by Kind or table name). Indexes are
+// created idempotently when NewDBStrategy initializes the table.
+func WithFieldIndexes(kind string, specs ...FieldIndexSpec) FactoryOption {
+	norm := normalizeKindName(kind)
+	cloned := cloneFieldIndexSpecs(specs)
+	return func(o *factoryOptions) {
+		if norm == "" || len(cloned) == 0 {
+			return
+		}
+		if o.fieldIndexes == nil {
+			o.fieldIndexes = make(map[string][]FieldIndexSpec)
+		}
+		o.fieldIndexes[norm] = append(o.fieldIndexes[norm], cloned...)
+	}
+}
+
+// WithRetentionPolicy configures native TTL and floor-preserving physical purge
+// for a Resource Kind (matched case-insensitively by Kind or table name).
+func WithRetentionPolicy(kind string, policy RetentionPolicy) FactoryOption {
+	norm := normalizeKindName(kind)
+	return func(o *factoryOptions) {
+		if norm == "" || policy.MaxAge <= 0 {
+			return
+		}
+		if o.retentionPolicies == nil {
+			o.retentionPolicies = make(map[string]RetentionPolicy)
+		}
+		o.retentionPolicies[norm] = policy
 	}
 }

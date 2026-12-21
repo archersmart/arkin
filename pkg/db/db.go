@@ -71,6 +71,7 @@ type db struct {
 	originID          string
 	clusterScoped     bool
 	compactionReady   bool
+	metrics           MetricsRecorder
 	extraFieldNames   map[string]int
 	extraFieldColumns map[string]string
 
@@ -609,7 +610,14 @@ func (d *db) beginTxOn(ctx context.Context, targetDB *sql.DB, cache *stmtCache, 
 	return context.WithValue(ctx, txKey{}, txContext{tx: tx, cache: cache}), tx, nil
 }
 
+func (d *db) incDBQuery(op string) {
+	if d.metrics != nil {
+		d.metrics.IncDBQuery(d.stmt.TableName(), op)
+	}
+}
+
 func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
+	d.incDBQuery("get")
 	row, err := d.queryRowPreparedRead(ctx, d.stmt.GetSQL(), namespace, name)
 	if err != nil {
 		return nil, err
@@ -628,6 +636,7 @@ func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
 	// Preserve cross-namespace lookup when callers pass empty namespace on a
 	// namespaced (or unscoped test) table.
 	if namespace == "" && !d.clusterScoped {
+		d.incDBQuery("get_by_name")
 		row, err = d.queryRowPreparedRead(ctx, d.stmt.GetByNameSQL(), name)
 		if err != nil {
 			return nil, err
@@ -765,6 +774,7 @@ func (d *db) list(ctx context.Context, namespace, name *string, rev int64, after
 }
 
 func (d *db) getTableMeta(ctx context.Context) (meta tableMeta, _ error) {
+	d.incDBQuery("tablemeta")
 	row, err := d.queryRowPreparedRead(ctx, d.stmt.TableMetaSQL())
 	if err != nil {
 		return meta, err
@@ -810,6 +820,7 @@ func (d *db) buildListQuery(namespace, name *string, rev int64, after bool, cont
 }
 
 func (d *db) doList(ctx context.Context, query string, args []any) (meta tableMeta, _ []record, _ error) {
+	d.incDBQuery("list")
 	rows, err := d.queryPreparedRead(ctx, query, args...)
 	if err != nil {
 		return meta, nil, err
@@ -955,6 +966,7 @@ func (d *db) doInsert(ctx context.Context, rec record) (id int64, err error) {
 	}
 
 	// Pass string(rec.value) so SQLite stores TEXT storage class rather than BLOB.
+	d.incDBQuery("insert")
 	args := append([]any{rec.name, rec.namespace, rec.previousID, rec.uid, createdAny, rec.deleted, string(rec.value)}, rec.vals...)
 	row, err := d.queryRowPrepared(ctx, d.stmt.InsertSQL(), args...)
 	if err == nil {
@@ -1023,6 +1035,42 @@ func (d *db) compact(ctx context.Context) (resultCount int64, _ error) {
 	return d.compactWithOptions(ctx, 0, true)
 }
 
+func (d *db) estimateCompactPurgeBytes(ctx context.Context) int64 {
+	tableName := d.stmt.TableName()
+	q := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM "%s" WHERE id IN (
+		SELECT id FROM (
+			SELECT id, deleted, created, previous_id,
+			       row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
+			FROM "%s"
+			WHERE id <= COALESCE((SELECT id FROM compaction WHERE name = '%s'), 0)
+		) AS subquery
+		WHERE deleted = 1 OR (rn > 1 AND created IS NULL) OR (previous_id IS NULL AND created IS NULL)
+		ORDER BY id
+		LIMIT 500
+	)`, tableName, tableName, tableName)
+	var bytes int64
+	_ = d.queryRowContext(ctx, q).Scan(&bytes)
+	return bytes
+}
+
+func (d *db) estimateCompactStripBytes(ctx context.Context) int64 {
+	tableName := d.stmt.TableName()
+	q := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM "%s" WHERE id IN (
+		SELECT id FROM (
+			SELECT id, created, value,
+			       row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
+			FROM "%s"
+			WHERE id <= COALESCE((SELECT id FROM compaction WHERE name = '%s'), 0)
+		) AS subquery
+		WHERE rn > 1 AND created = 1 AND value != ''
+		ORDER BY id
+		LIMIT 500
+	)`, tableName, tableName, tableName)
+	var bytes int64
+	_ = d.queryRowContext(ctx, q).Scan(&bytes)
+	return bytes
+}
+
 func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, updateWatermark bool) (resultCount int64, _ error) {
 	if kotel.Enabled(ctx, kotel.LevelVerbose) {
 		var span trace.Span
@@ -1030,7 +1078,12 @@ func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, u
 		defer span.End()
 	}
 
+	var reclaimedBytes int64
 	for {
+		var batchBytes int64
+		if d.metrics != nil {
+			batchBytes = d.estimateCompactPurgeBytes(ctx)
+		}
 		result, err := d.execContext(ctx, d.stmt.CompactSQL())
 		if err != nil {
 			return resultCount, err
@@ -1042,6 +1095,9 @@ func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, u
 		} else if count == 0 {
 			break
 		}
+		if d.metrics != nil {
+			reclaimedBytes += batchBytes
+		}
 		if batchYield > 0 && !sleepContext(ctx, batchYield) {
 			return resultCount, ctx.Err()
 		}
@@ -1052,6 +1108,10 @@ func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, u
 	// space while preserving UNIQUE (name, namespace, created).
 	if stripSQL := d.stmt.CompactStripSQL(); stripSQL != "" {
 		for {
+			var batchBytes int64
+			if d.metrics != nil {
+				batchBytes = d.estimateCompactStripBytes(ctx)
+			}
 			result, err := d.execContext(ctx, stripSQL)
 			if err != nil {
 				return resultCount, err
@@ -1062,9 +1122,21 @@ func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, u
 			} else if count == 0 {
 				break
 			}
+			if d.metrics != nil {
+				reclaimedBytes += batchBytes
+			}
 			if batchYield > 0 && !sleepContext(ctx, batchYield) {
 				return resultCount, ctx.Err()
 			}
+		}
+	}
+
+	if d.metrics != nil {
+		if resultCount > 0 {
+			d.metrics.AddCompactionRowsPurged(d.stmt.TableName(), resultCount)
+		}
+		if reclaimedBytes > 0 {
+			d.metrics.AddCompactionBytesReclaimed(d.stmt.TableName(), reclaimedBytes)
 		}
 	}
 
