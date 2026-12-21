@@ -537,13 +537,20 @@ func TestNotifyUnderSustainedWrites(t *testing.T) {
 			before := wakes.count()
 			start := time.Now()
 
-			var written int
+			var (
+				written int
+				ticker  *time.Ticker
+			)
+			if tc.pause > 0 {
+				ticker = time.NewTicker(tc.pause)
+				defer ticker.Stop()
+			}
 			for time.Since(start) < 6*time.Second {
 				_, err = writer.Create(ctx, newTestKind(fmt.Sprintf("storm-%d", written)))
 				require.NoError(t, err)
 				written++
-				if tc.pause > 0 {
-					time.Sleep(tc.pause)
+				if ticker != nil {
+					<-ticker.C
 				}
 			}
 			elapsed := time.Since(start)

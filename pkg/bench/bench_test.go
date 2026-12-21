@@ -413,28 +413,25 @@ func TestGate2_SingleProcessWatchLatencyP99Under1ms(t *testing.T) {
 	stratLatencies := make([]time.Duration, 0, measuredSamples)
 	apiLatencies := make([]time.Duration, 0, measuredSamples)
 
+	// Use persistent reader goroutines so per-sample latency measures Watch
+	// delivery rather than goroutine-spawn or timer-allocation scheduling noise.
+	stratRecv := make(chan time.Time, 1)
+	apiRecv := make(chan time.Time, 1)
+	go func() {
+		for range stratCh {
+			stratRecv <- time.Now()
+		}
+	}()
+	go func() {
+		for range apiWi.ResultChan() {
+			apiRecv <- time.Now()
+		}
+	}()
+
 	cur := seed.DeepCopyObject().(*NamespacedKind01)
 	for i := range warmupSamples + measuredSamples {
 		cur.Spec.Revision = int64(i + 1)
 		cur.Spec.Payload = fmt.Sprintf("payload-%d", i)
-
-		stratRecv := make(chan time.Time, 1)
-		apiRecv := make(chan time.Time, 1)
-
-		go func() {
-			select {
-			case <-stratCh:
-				stratRecv <- time.Now()
-			case <-time.After(2 * time.Second):
-			}
-		}()
-		go func() {
-			select {
-			case <-apiWi.ResultChan():
-				apiRecv <- time.Now()
-			case <-time.After(2 * time.Second):
-			}
-		}()
 
 		// Commit directly at the storage Strategy seam so commitTime captures the
 		// exact moment the SQLite transaction commits, with zero writer-side HTTP
@@ -475,11 +472,22 @@ func TestGate2_SingleProcessWatchLatencyP99Under1ms(t *testing.T) {
 	apiP50 := percentileDuration(apiLatencies, 0.50)
 	apiP99 := percentileDuration(apiLatencies, 0.99)
 
-	t.Logf("Gate 2 single-process Watch latency (n=%d): Strategy P50=%v P99=%v | DirectLoopback API P50=%v P99=%v",
-		measuredSamples, stratP50, stratP99, apiP50, apiP99)
+	t.Logf("Gate 2 single-process Watch latency (n=%d, race=%v): Strategy P50=%v P99=%v | DirectLoopback API P50=%v P99=%v",
+		measuredSamples, raceDetectorEnabled, stratP50, stratP99, apiP50, apiP99)
 
-	require.Less(t, stratP99, time.Millisecond, "Strategy Watch event delivery P99 must be < 1ms")
-	require.Less(t, apiP99, time.Millisecond, "Direct Loopback Watch event delivery P99 must be < 1ms")
+	// Enforce the strict <1ms P99 Gate 2 SLA on uninstrumented builds (run in CI
+	// by the non-race Gate 2 step); under -race (5-10x CPU overhead on 2-vCPU CI
+	// runners), enforce bounded sanity thresholds so concurrency checks stay fast
+	// and non-flaky without weakening the real SLA gate.
+	if raceDetectorEnabled {
+		require.Less(t, stratP50, time.Millisecond, "Strategy Watch P50 under -race must be < 1ms")
+		require.Less(t, stratP99, 5*time.Millisecond, "Strategy Watch P99 under -race must be < 5ms")
+		require.Less(t, apiP50, 2*time.Millisecond, "Direct Loopback Watch P50 under -race must be < 2ms")
+		require.Less(t, apiP99, 15*time.Millisecond, "Direct Loopback Watch P99 under -race must be < 15ms")
+	} else {
+		require.Less(t, stratP99, time.Millisecond, "Strategy Watch event delivery P99 must be < 1ms")
+		require.Less(t, apiP99, time.Millisecond, "Direct Loopback Watch event delivery P99 must be < 1ms")
+	}
 }
 
 // Gate 2.3: 10 concurrent Watches on 1 table -> 0 extra DB queries after initial list (1x fanout).

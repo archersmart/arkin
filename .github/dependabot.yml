@@ -13,6 +13,13 @@ updates:
       opentelemetry:
         patterns:
           - "go.opentelemetry.io/*"
+    ignore:
+      # Keep Kubernetes libraries aligned with Go 1.26 / Archer's v0.36 minor line;
+      # k8s.io v0.38+ requires Go 1.27 and breaks RESTUpdateStrategy.AllowCreateOnUpdate.
+      - dependency-name: "k8s.io/*"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "sigs.k8s.io/controller-runtime"
+        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: github-actions
     directory: /
