@@ -3,9 +3,33 @@ package db
 import "time"
 
 const (
-	defaultReaderPoolSize = 4
-	defaultWatchRingSize  = 1024
+	defaultReaderPoolSize    = 4
+	defaultWatchRingSize     = 1024
+	defaultSQLiteBusyTimeout = 30 * time.Second
+	defaultSQLiteCacheSizeKB = -16000
 )
+
+// SQLitePragmas configures SQLite WAL and connection pragmas applied by NewFactory.
+type SQLitePragmas struct {
+	// BusyTimeout sets PRAGMA busy_timeout. Defaults to 30s when <= 0.
+	BusyTimeout time.Duration
+	// CacheSizeKB sets PRAGMA cache_size. Negative values specify KiB
+	// (default -16000 for ~16 MiB); positive values specify page count.
+	CacheSizeKB int
+	// TempStoreMemory sets PRAGMA temp_store = MEMORY when true. Defaults to true.
+	TempStoreMemory bool
+	// Synchronous optionally sets PRAGMA synchronous ("NORMAL", "FULL", "EXTRA").
+	// Empty leaves SQLite's default untouched. Unsafe values such as "OFF" are rejected.
+	Synchronous string
+}
+
+func defaultSQLitePragmas() SQLitePragmas {
+	return SQLitePragmas{
+		BusyTimeout:     defaultSQLiteBusyTimeout,
+		CacheSizeKB:     defaultSQLiteCacheSizeKB,
+		TempStoreMemory: true,
+	}
+}
 
 // FactoryOption configures optional behavior of a Factory created by NewFactory.
 type FactoryOption func(*factoryOptions)
@@ -16,7 +40,10 @@ type factoryOptions struct {
 	watchRingSize      int
 	compactionInterval time.Duration
 	disableCompaction  bool
+	sqlitePragmas      SQLitePragmas
+	sqlitePragmasSet   bool
 	metrics            MetricsRecorder
+	slowQueryThreshold time.Duration
 	readCache          ReadCacheOptions
 	fieldIndexes       map[string][]FieldIndexSpec
 	retentionPolicies  map[string]RetentionPolicy
@@ -27,6 +54,23 @@ func defaultFactoryOptions() factoryOptions {
 		readerPoolSize:     defaultReaderPoolSize,
 		watchRingSize:      defaultWatchRingSize,
 		compactionInterval: compactionInterval,
+		sqlitePragmas:      defaultSQLitePragmas(),
+		slowQueryThreshold: defaultSlowQueryThreshold,
+	}
+}
+
+// WithSQLitePragmas configures SQLite connection pragmas (busy_timeout,
+// cache_size, temp_store, and optional synchronous mode).
+func WithSQLitePragmas(pragmas SQLitePragmas) FactoryOption {
+	if pragmas.BusyTimeout <= 0 {
+		pragmas.BusyTimeout = defaultSQLiteBusyTimeout
+	}
+	if pragmas.CacheSizeKB == 0 {
+		pragmas.CacheSizeKB = defaultSQLiteCacheSizeKB
+	}
+	return func(o *factoryOptions) {
+		o.sqlitePragmas = pragmas
+		o.sqlitePragmasSet = true
 	}
 }
 
@@ -83,6 +127,17 @@ func WithMetrics(collector MetricsRecorder) FactoryOption {
 	}
 }
 
+// WithSlowQueryThreshold configures the duration threshold above which database
+// operations are reported to MetricsRecorder.RecordSlowQuery. Non-positive
+// values are ignored. Has zero overhead when metrics are disabled.
+func WithSlowQueryThreshold(d time.Duration) FactoryOption {
+	return func(o *factoryOptions) {
+		if d > 0 {
+			o.slowQueryThreshold = d
+		}
+	}
+}
+
 // WithReadCache configures the opt-in per-Kind write-through Read Cache (ADR-0002).
 // By default Read Cache is disabled so direct-SQL writes never observe stale state.
 func WithReadCache(opts ReadCacheOptions) FactoryOption {
@@ -114,7 +169,7 @@ func WithFieldIndexes(kind string, specs ...FieldIndexSpec) FactoryOption {
 func WithRetentionPolicy(kind string, policy RetentionPolicy) FactoryOption {
 	norm := normalizeKindName(kind)
 	return func(o *factoryOptions) {
-		if norm == "" || policy.MaxAge <= 0 {
+		if norm == "" || !policy.active() {
 			return
 		}
 		if o.retentionPolicies == nil {

@@ -6,9 +6,11 @@ import (
 	"database/sql/driver"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1336,4 +1338,132 @@ func TestIdempotentSQLiteMigration(t *testing.T) {
 	assert.Contains(t, legacyExecs[0], "idx_legacytest_ns_name_id")
 	assert.Contains(t, legacyExecs[1], "ADD COLUMN spec_extra")
 	assert.Contains(t, legacyExecs[2], "idx_legacytest_field_names")
+}
+
+// fakePostgresMigrateConn simulates Postgres catalog queries (information_schema.columns,
+// pg_indexes) and records all executed DDL so Postgres BIGINT migration logic is verified
+// deterministically without requiring a live Postgres instance.
+type fakePostgresMigrateState struct {
+	mu       sync.Mutex
+	colTypes map[string]string // "table.col" -> data_type ("integer" or "bigint")
+	execs    []string
+}
+
+type fakePostgresConnector struct {
+	state *fakePostgresMigrateState
+}
+
+func (c fakePostgresConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakePostgresConn{state: c.state}, nil
+}
+
+func (c fakePostgresConnector) Driver() driver.Driver { return nil }
+
+type fakePostgresConn struct {
+	state *fakePostgresMigrateState
+}
+
+func (c *fakePostgresConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (c *fakePostgresConn) Close() error                        { return nil }
+func (c *fakePostgresConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+
+func (c *fakePostgresConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	c.state.execs = append(c.state.execs, query)
+
+	// Simulate Postgres ALTER TABLE "t" ALTER COLUMN "c" TYPE BIGINT updating column type.
+	upper := strings.ToUpper(query)
+	if strings.Contains(upper, "ALTER TABLE") && strings.Contains(upper, "TYPE BIGINT") {
+		for k := range c.state.colTypes {
+			parts := strings.SplitN(k, ".", 2)
+			if len(parts) == 2 &&
+				strings.Contains(query, `"`+parts[0]+`"`) &&
+				strings.Contains(query, `"`+parts[1]+`"`) {
+				c.state.colTypes[k] = "bigint"
+			}
+		}
+	}
+	return driver.RowsAffected(0), nil
+}
+
+func (c *fakePostgresConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+
+	if strings.Contains(query, "information_schema.columns") && strings.Contains(query, "data_type") && len(args) >= 2 {
+		tbl, _ := args[0].Value.(string)
+		col, _ := args[1].Value.(string)
+		if dt, ok := c.state.colTypes[tbl+"."+col]; ok {
+			return &singleValueRows{cols: []string{"data_type"}, val: dt}, nil
+		}
+		return &singleValueRows{cols: []string{"data_type"}, empty: true}, nil
+	}
+	if strings.Contains(query, "pg_indexes") {
+		return &singleValueRows{cols: []string{"indexdef"}, empty: true}, nil
+	}
+	return &singleValueRows{cols: []string{"count"}, val: int64(1)}, nil
+}
+
+type singleValueRows struct {
+	cols  []string
+	val   driver.Value
+	empty bool
+	done  bool
+}
+
+func (r *singleValueRows) Columns() []string { return r.cols }
+func (r *singleValueRows) Close() error      { return nil }
+func (r *singleValueRows) Next(dest []driver.Value) error {
+	if r.empty || r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
+}
+
+func TestPostgresBigIntIdempotentMigration(t *testing.T) {
+	assert.Equal(t,
+		`ALTER TABLE "widgets" ALTER COLUMN "previous_id" TYPE BIGINT`,
+		postgresAlterColumnBigIntSQL("widgets", "previous_id"),
+	)
+
+	state := &fakePostgresMigrateState{
+		colTypes: map[string]string{
+			"compaction.id":       "integer",
+			"widgets.id":          "integer",
+			"widgets.previous_id": "integer",
+		},
+	}
+	sqlDB := sql.OpenDB(fakePostgresConnector{state: state})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	d := &db{
+		sqlDB: sqlDB,
+		stmt:  statements.New("widgets", nil, true),
+		gvk:   testGVK,
+	}
+
+	// First migrate: all 3 legacy INTEGER columns must be upgraded to BIGINT.
+	require.NoError(t, d.migrate(context.Background(), nil, nil))
+
+	var alters []string
+	for _, q := range state.execs {
+		if strings.Contains(q, "ALTER TABLE") && strings.Contains(q, "TYPE BIGINT") {
+			alters = append(alters, q)
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		`ALTER TABLE "compaction" ALTER COLUMN "id" TYPE BIGINT`,
+		`ALTER TABLE "widgets" ALTER COLUMN "id" TYPE BIGINT`,
+		`ALTER TABLE "widgets" ALTER COLUMN "previous_id" TYPE BIGINT`,
+	}, alters)
+
+	// Second migrate: columns are now BIGINT -> zero ALTER TABLE statements executed.
+	state.execs = nil
+	require.NoError(t, d.migrate(context.Background(), nil, nil))
+	for _, q := range state.execs {
+		assert.NotContains(t, q, "ALTER TABLE", "BIGINT migration must be idempotent once columns are bigint")
+	}
 }

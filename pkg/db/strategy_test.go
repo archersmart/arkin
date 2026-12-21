@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/archersmart/arkin/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -509,5 +510,36 @@ func TestStrategyUpdateNoOpDedup(t *testing.T) {
 		var valType string
 		require.NoError(t, s.db.sqlDB.QueryRow("SELECT typeof(value) FROM strategytest WHERE id = 4").Scan(&valType))
 		assert.Equal(t, "text", valType, "stored value column must preserve SQLite TEXT storage class")
+	}
+}
+
+func TestWatchAllowWatchBookmarksEmitsTypedBookmarkEvents(t *testing.T) {
+	prevInterval := watchBookmarkInterval
+	watchBookmarkInterval = 25 * time.Millisecond
+	t.Cleanup(func() { watchBookmarkInterval = prevInterval })
+
+	watchCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := newStrategy(t)
+	w, err := s.Watch(watchCtx, "", storage.ListOptions{
+		ResourceVersion: "3",
+		ProgressNotify:  false,
+		Predicate: storage.SelectionPredicate{
+			AllowWatchBookmarks: true,
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case ev, ok := <-w:
+		require.True(t, ok, "watch channel closed unexpectedly")
+		assert.Equal(t, watch.Bookmark, ev.Type)
+		require.NotNil(t, ev.Object, "bookmark event object must be non-nil")
+		bm, ok := ev.Object.(*TestKind)
+		require.True(t, ok, "bookmark event object must be typed *TestKind, got %T", ev.Object)
+		assert.Equal(t, "3", bm.ResourceVersion)
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for bookmark event when AllowWatchBookmarks=true")
 	}
 }

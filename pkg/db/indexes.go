@@ -46,14 +46,15 @@ type FieldQueryOptions struct {
 	OrderBy string
 	// Desc orders results descending when true, ascending when false.
 	Desc bool
-	// AfterID is the Revision Number keyset cursor for pagination.
-	// When ordering by id: Desc=true returns rows with id < AfterID; Desc=false
-	// returns rows with id > AfterID.
-	// When ordering by a Projection Field: paginates strictly past (AfterValue, AfterID).
-	// If AfterValue is empty and AfterID > 0, the cursor row's OrderBy column is
-	// resolved automatically inside the same read snapshot.
-	AfterID    int64
-	AfterValue string
+	// AfterRevision is the Revision Number keyset cursor for pagination.
+	// When ordering by id: Desc=true returns rows with id < AfterRevision; Desc=false
+	// returns rows with id > AfterRevision.
+	// When ordering by a Projection Field or other column: paginates strictly past
+	// (AfterValue, AfterRevision). If AfterValue is nil and AfterRevision > 0, the
+	// cursor row's OrderBy column is resolved automatically inside the same read
+	// snapshot (returning an error if that revision was compacted/purged).
+	AfterRevision int64
+	AfterValue    any
 	// Limit bounds the maximum number of returned Resources (0 = unlimited).
 	Limit int
 }
@@ -315,17 +316,18 @@ func (s *Strategy) QueryByFields(ctx context.Context, opts FieldQueryOptions) (t
 		_ = tx.Rollback()
 	}()
 
-	cursorVal := opts.AfterValue
-	hasCursor := opts.AfterID > 0
-	if hasCursor && orderCol != "id" && cursorVal == "" {
-		lookupSQL := fmt.Sprintf(`SELECT COALESCE(CAST(%s AS TEXT), '') FROM %s WHERE id = $1`, orderCol, quotedTable)
-		s.db.incDBQuery("query_by_fields_cursor")
-		if err := s.db.queryRowContext(txCtx, lookupSQL, opts.AfterID).Scan(&cursorVal); err != nil {
+	var cursorVal any = opts.AfterValue
+	hasCursor := opts.AfterRevision > 0
+	if hasCursor && orderCol != "id" && cursorVal == nil {
+		lookupSQL := fmt.Sprintf(`SELECT %s FROM %s WHERE id = $1`, orderCol, quotedTable)
+		cursorStart := s.db.startQueryTimer()
+		err := s.db.queryRowContext(txCtx, lookupSQL, opts.AfterRevision).Scan(&cursorVal)
+		s.db.finishDBQuery("query_by_fields_cursor", cursorStart, true)
+		if err != nil {
 			if err == sql.ErrNoRows {
-				hasCursor = false
-			} else {
-				return nil, err
+				return nil, fmt.Errorf("cursor revision %d not found or compacted; provide AfterValue to continue", opts.AfterRevision)
 			}
+			return nil, err
 		}
 	}
 
@@ -360,14 +362,35 @@ WHERE r.deleted = 0`, quotedTable)
 		}
 		if orderCol == "id" {
 			fmt.Fprintf(&b, "\n  AND r.id %s %s", cmpOp, nextArg())
-			args = append(args, opts.AfterID)
+			args = append(args, opts.AfterRevision)
+		} else if opts.Desc {
+			// DESC NULLS LAST: non-NULL values appear before NULLs.
+			if cursorVal == nil {
+				pID := nextArg()
+				fmt.Fprintf(&b, "\n  AND (r.%s IS NULL AND r.id < %s)", orderCol, pID)
+				args = append(args, opts.AfterRevision)
+			} else {
+				pVal1 := nextArg()
+				pVal2 := nextArg()
+				pID := nextArg()
+				fmt.Fprintf(&b, "\n  AND (r.%s IS NULL OR r.%s < %s OR (r.%s = %s AND r.id < %s))",
+					orderCol, orderCol, pVal1, orderCol, pVal2, pID)
+				args = append(args, cursorVal, cursorVal, opts.AfterRevision)
+			}
 		} else {
-			pVal1 := nextArg()
-			pVal2 := nextArg()
-			pID := nextArg()
-			fmt.Fprintf(&b, "\n  AND (r.%s %s %s OR (r.%s = %s AND r.id %s %s))",
-				orderCol, cmpOp, pVal1, orderCol, pVal2, cmpOp, pID)
-			args = append(args, cursorVal, cursorVal, opts.AfterID)
+			// ASC NULLS FIRST: NULL values appear before non-NULL values.
+			if cursorVal == nil {
+				pID := nextArg()
+				fmt.Fprintf(&b, "\n  AND (r.%s IS NOT NULL OR (r.%s IS NULL AND r.id > %s))", orderCol, orderCol, pID)
+				args = append(args, opts.AfterRevision)
+			} else {
+				pVal1 := nextArg()
+				pVal2 := nextArg()
+				pID := nextArg()
+				fmt.Fprintf(&b, "\n  AND (r.%s > %s OR (r.%s = %s AND r.id > %s))",
+					orderCol, pVal1, orderCol, pVal2, pID)
+				args = append(args, cursorVal, cursorVal, opts.AfterRevision)
+			}
 		}
 	}
 
@@ -379,14 +402,16 @@ WHERE r.deleted = 0`, quotedTable)
         AND newer.id > r.id
   )`, quotedTable)
 
-	dir := "ASC"
-	if opts.Desc {
-		dir = "DESC"
-	}
 	if orderCol == "id" {
-		fmt.Fprintf(&b, "\nORDER BY r.id %s", dir)
+		if opts.Desc {
+			b.WriteString("\nORDER BY r.id DESC")
+		} else {
+			b.WriteString("\nORDER BY r.id ASC")
+		}
+	} else if opts.Desc {
+		fmt.Fprintf(&b, "\nORDER BY r.%s DESC NULLS LAST, r.id DESC", orderCol)
 	} else {
-		fmt.Fprintf(&b, "\nORDER BY r.%s %s, r.id %s", orderCol, dir, dir)
+		fmt.Fprintf(&b, "\nORDER BY r.%s ASC NULLS FIRST, r.id ASC", orderCol)
 	}
 
 	if opts.Limit > 0 {
@@ -394,12 +419,16 @@ WHERE r.deleted = 0`, quotedTable)
 		args = append(args, opts.Limit)
 	}
 
-	s.db.incDBQuery("query_by_fields")
+	qStart := s.db.startQueryTimer()
 	rows, err := s.db.queryPreparedRead(txCtx, b.String(), args...)
 	if err != nil {
+		s.db.finishDBQuery("query_by_fields", qStart, true)
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		_ = rows.Close()
+		s.db.finishDBQuery("query_by_fields", qStart, true)
+	}()
 
 	var objs []runtime.Object
 	for rows.Next() {

@@ -14,10 +14,16 @@ import (
 // RetentionPolicy configures native TTL and floor-preserving physical purge
 // for a Resource Kind inside the unified Factory maintenance scheduler.
 type RetentionPolicy struct {
-	// MaxAge is the maximum age of a Resource (measured from metadata.creationTimestamp
-	// for live Resources, or metadata.deletionTimestamp for Tombstones) before it
-	// becomes eligible for physical purge. Policies with MaxAge <= 0 are inactive.
+	// MaxAge is the maximum age of a live Resource (measured from
+	// metadata.creationTimestamp) before it becomes eligible for physical purge.
+	// When TombstoneMaxAge == 0, MaxAge also governs Tombstones.
 	MaxAge time.Duration
+	// TombstoneMaxAge optionally configures an independent maximum age for
+	// Tombstones (measured from metadata.deletionTimestamp). When > 0, Tombstones
+	// older than TombstoneMaxAge are purged independently of live MaxAge (allowing
+	// Tombstone-only policies when MaxAge <= 0, or faster Tombstone reclamation
+	// than live retention). When <= 0, falls back to MaxAge.
+	TombstoneMaxAge time.Duration
 	// MinKeepPerKey preserves at least this many newest live Resources per key
 	// group even if older than MaxAge. Tombstones do not count toward this floor.
 	MinKeepPerKey int
@@ -30,6 +36,17 @@ type RetentionPolicy struct {
 	Interval time.Duration
 }
 
+func (p RetentionPolicy) active() bool {
+	return p.MaxAge > 0 || p.TombstoneMaxAge > 0
+}
+
+func (p RetentionPolicy) effectiveTombstoneMaxAge() time.Duration {
+	if p.TombstoneMaxAge > 0 {
+		return p.TombstoneMaxAge
+	}
+	return p.MaxAge
+}
+
 type retentionState struct {
 	policy    RetentionPolicy
 	keyColumn string
@@ -38,7 +55,7 @@ type retentionState struct {
 }
 
 func newRetentionState(policy RetentionPolicy, extraFieldCols map[string]string, defaultInterval time.Duration) (*retentionState, error) {
-	if policy.MaxAge <= 0 {
+	if !policy.active() {
 		return nil, nil
 	}
 	keyCol := "namespace"
@@ -119,12 +136,20 @@ func parseRetentionTimestamp(raw []byte, deleted int16) time.Time {
 // advances the Revision Watermark before physical deletion so Revision Numbers
 // remain strictly monotonic, and invalidates Read Cache if any rows were purged.
 func runRetentionPass(ctx context.Context, ts *tableState, now time.Time) (purgedRows int64, purgedBytes int64, err error) {
-	if ts == nil || ts.retention == nil || ts.retention.policy.MaxAge <= 0 {
+	if ts == nil || ts.retention == nil || !ts.retention.policy.active() {
 		return 0, 0, nil
 	}
 
 	rs := ts.retention
-	cutoff := now.Add(-rs.policy.MaxAge)
+	liveMaxAge := rs.policy.MaxAge
+	tombstoneMaxAge := rs.policy.effectiveTombstoneMaxAge()
+	var liveCutoff, tombstoneCutoff time.Time
+	if liveMaxAge > 0 {
+		liveCutoff = now.Add(-liveMaxAge)
+	}
+	if tombstoneMaxAge > 0 {
+		tombstoneCutoff = now.Add(-tombstoneMaxAge)
+	}
 	tableName := ts.tableName
 	quotedTable := fmt.Sprintf(`"%s"`, tableName)
 
@@ -158,12 +183,14 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 		}
 		c.timestamp = parseRetentionTimestamp(val, c.deleted)
 		if c.deleted != 0 {
-			if !c.timestamp.IsZero() && c.timestamp.Before(cutoff) {
+			if tombstoneMaxAge > 0 && !c.timestamp.IsZero() && c.timestamp.Before(tombstoneCutoff) {
 				tombstones = append(tombstones, c)
 			}
 			continue
 		}
-		liveByKey[c.key] = append(liveByKey[c.key], c)
+		if liveMaxAge > 0 {
+			liveByKey[c.key] = append(liveByKey[c.key], c)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -174,25 +201,27 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 	var toPurge []retentionCandidate
 	toPurge = append(toPurge, tombstones...)
 
-	minKeep := rs.policy.MinKeepPerKey
-	if minKeep < 0 {
-		minKeep = 0
-	}
-	for _, group := range liveByKey {
-		if len(group) <= minKeep {
-			continue
+	if liveMaxAge > 0 {
+		minKeep := rs.policy.MinKeepPerKey
+		if minKeep < 0 {
+			minKeep = 0
 		}
-		// Sort newest-first (timestamp DESC, id DESC) so the newest minKeep items are protected.
-		sort.Slice(group, func(i, j int) bool {
-			if !group[i].timestamp.Equal(group[j].timestamp) {
-				return group[i].timestamp.After(group[j].timestamp)
+		for _, group := range liveByKey {
+			if len(group) <= minKeep {
+				continue
 			}
-			return group[i].id > group[j].id
-		})
-		for i := minKeep; i < len(group); i++ {
-			c := group[i]
-			if !c.timestamp.IsZero() && c.timestamp.Before(cutoff) {
-				toPurge = append(toPurge, c)
+			// Sort newest-first (timestamp DESC, id DESC) so the newest minKeep items are protected.
+			sort.Slice(group, func(i, j int) bool {
+				if !group[i].timestamp.Equal(group[j].timestamp) {
+					return group[i].timestamp.After(group[j].timestamp)
+				}
+				return group[i].id > group[j].id
+			})
+			for i := minKeep; i < len(group); i++ {
+				c := group[i]
+				if !c.timestamp.IsZero() && c.timestamp.Before(liveCutoff) {
+					toPurge = append(toPurge, c)
+				}
 			}
 		}
 	}
@@ -215,11 +244,22 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 		_ = tx.Rollback()
 	}()
 
+	// On Postgres, acquire the exclusive table lock before deleting or advancing
+	// compaction.id so concurrent peer inserts cannot race with created = 1 uniqueness.
+	if lockSQL := ts.db.stmt.TableLockSQL(); lockSQL != "" {
+		if _, err := tx.ExecContext(ctx, lockSQL); err != nil {
+			return 0, 0, err
+		}
+	}
+
 	checkNewerSQL := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE namespace = $1 AND name = $2 AND id > $3`, quotedTable)
 	sumBytesSQL := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM %s WHERE namespace = $1 AND name = $2 AND id <= $3`, quotedTable)
 	deleteSQL := fmt.Sprintf(`DELETE FROM %s WHERE namespace = $1 AND name = $2 AND id <= $3`, quotedTable)
 
-	var maxPurgedID int64
+	var (
+		maxPurgedID int64
+		purgedLive  bool
+	)
 	for _, c := range toPurge {
 		if ctx.Err() != nil {
 			return 0, 0, ctx.Err()
@@ -252,20 +292,60 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 			if c.id > maxPurgedID {
 				maxPurgedID = c.id
 			}
+			if c.deleted == 0 {
+				purgedLive = true
+			}
 		}
 	}
 
-	// Advance compaction watermark to at least maxPurgedID so Revision Numbers
-	// remain strictly monotonic even if retention empties the entire table.
+	var resetRev int64
+	// Advance compaction watermark so Revision Numbers remain strictly monotonic
+	// even if retention empties the entire table. When live rows are physically
+	// purged without writing tombstones, advance past the current highest Revision
+	// Number so active Watch Streams receive 410 Gone and re-sync cleanly instead
+	// of retaining purged live objects.
 	if maxPurgedID > 0 {
+		maxFn := "MAX"
+		if ts.postgres {
+			maxFn = "GREATEST"
+		}
+		highestSQL := fmt.Sprintf(
+			`SELECT %s(COALESCE((SELECT MAX(id) FROM %s), 0), COALESCE((SELECT id FROM compaction WHERE name = $1), 0))`,
+			maxFn, quotedTable,
+		)
+		var currentHighest int64
+		if err := tx.QueryRowContext(ctx, highestSQL, tableName).Scan(&currentHighest); err != nil {
+			return 0, 0, err
+		}
+		if maxPurgedID > currentHighest {
+			currentHighest = maxPurgedID
+		}
+
+		newWatermark := maxPurgedID
+		if purgedLive {
+			newWatermark = currentHighest + 1
+		}
+		resetRev = currentHighest
+		if newWatermark > resetRev {
+			resetRev = newWatermark
+		}
+
 		var watermarkSQL string
 		if ts.postgres {
 			watermarkSQL = `INSERT INTO compaction(name, id) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET id = GREATEST(compaction.id, EXCLUDED.id)`
 		} else {
 			watermarkSQL = `INSERT INTO compaction(name, id) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET id = MAX(compaction.id, excluded.id)`
 		}
-		if _, err := tx.ExecContext(ctx, watermarkSQL, tableName, maxPurgedID); err != nil {
+		if _, err := tx.ExecContext(ctx, watermarkSQL, tableName, newWatermark); err != nil {
 			return 0, 0, err
+		}
+
+		if ts.db.notify {
+			if notifySQL := ts.db.notifySQL(); notifySQL != "" {
+				if _, err := tx.ExecContext(ctx, notifySQL); err != nil {
+					return 0, 0, err
+				}
+			}
 		}
 	}
 
@@ -277,8 +357,10 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 
 	if purgedRows > 0 {
 		ts.invalidateCache()
+		ts.ring.Reset(resetRev)
+		ts.broadcastChange()
 		if ts.metrics != nil {
-			ts.metrics.AddCompactionRowsPurged(tableName, purgedRows)
+			ts.metrics.AddCompactionRevisionsPurged(tableName, purgedRows)
 			if purgedBytes > 0 {
 				ts.metrics.AddCompactionBytesReclaimed(tableName, purgedBytes)
 			}

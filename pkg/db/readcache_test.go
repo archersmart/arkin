@@ -668,3 +668,130 @@ func TestReadCacheConcurrentStressRace(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestReadCacheBoundedPutRejectsStaleOverwriteAndGhostResurrection(t *testing.T) {
+	c := newReadCache(2)
+	gen0 := c.gen.Load()
+	obj1v1 := &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default", ResourceVersion: "1"}, Value: "v1"}
+	obj2 := &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "default", ResourceVersion: "2"}, Value: "b"}
+	obj3 := &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "default", ResourceVersion: "3"}, Value: "c"}
+
+	require.True(t, c.LoadCurrentState(gen0, 3, []cacheEntry{
+		{rev: 1, namespace: "default", name: "a", obj: obj1v1},
+		{rev: 2, namespace: "default", name: "b", obj: obj2},
+		{rev: 3, namespace: "default", name: "c", obj: obj3},
+	}))
+
+	// 1. In-flight miss reads a@rev=1 while gen is genBeforeDelete; concurrent Delete(a@rev=4) arrives.
+	genBeforeDelete := c.gen.Load()
+	c.ApplyDelete(4, "default", "a")
+	c.PutBounded(genBeforeDelete, 1, obj1v1)
+	_, found, _ := c.Get("default", "a", false)
+	assert.False(t, found, "PutBounded from stale gen must never resurrect a deleted Resource")
+
+	// 2. In-flight miss reads b@rev=2 while concurrent Update(b@rev=5) occurs; PutBounded must not overwrite rev=5.
+	genBeforeUpdate := c.gen.Load()
+	obj2v5 := &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "default", ResourceVersion: "5"}, Value: "v5"}
+	c.ApplyWrite(5, obj2v5)
+	c.PutBounded(genBeforeUpdate, 2, obj2)
+	got, found, _ := c.Get("default", "b", false)
+	require.True(t, found)
+	assert.Equal(t, "v5", got.(*TestKind).Value, "PutBounded must never overwrite a newer Update")
+
+	// 3. Even if b@rev=5 is evicted before PutBounded arrives, stale gen must still be rejected.
+	genBeforeEvict := c.gen.Load()
+	c.ApplyWrite(6, &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "default", ResourceVersion: "6"}, Value: "d"})
+	c.ApplyWrite(7, &TestKind{ObjectMeta: metav1.ObjectMeta{Name: "e", Namespace: "default", ResourceVersion: "7"}, Value: "e"})
+	c.PutBounded(genBeforeEvict, 2, obj2)
+	_, found, _ = c.Get("default", "b", false)
+	assert.False(t, found, "PutBounded from pre-eviction stale gen must not re-insert stale entry")
+}
+
+func TestReadCacheBoundedConcurrentGetVsUpdateDeleteNoStaleOrGhost(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite bounded Read Cache concurrency test")
+	}
+
+	f, err := NewFactory(
+		newTestScheme(),
+		"sqlite://"+filepath.Join(t.TempDir(), "rc-bounded-race.db"),
+		WithDisableCompaction(),
+		WithReadCache(ReadCacheOptions{
+			Enabled:           true,
+			MaxEntriesPerKind: 2,
+		}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(f.Close)
+
+	cs, err := f.NewDBStrategy(&TestKind{})
+	require.NoError(t, err)
+	s := cs.(*Strategy)
+
+	const numObjects = 8
+	latest := make([]*TestKind, numObjects)
+	for i := range numObjects {
+		created, err := s.Create(context.Background(), &TestKind{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("b-%d", i),
+				Namespace: "default",
+				UID:       ktypes.UID(fmt.Sprintf("uid-b-%d", i)),
+			},
+			Value: "v0",
+		})
+		require.NoError(t, err)
+		latest[i] = created.(*TestKind)
+	}
+
+	// Warm bounded cache so complete == false (cache holds only 2 of 8 objects).
+	_, err = s.List(context.Background(), "default", storage.ListOptions{})
+	require.NoError(t, err)
+
+	stopReaders := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for range 6 {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				_, _ = s.Get(context.Background(), "default", fmt.Sprintf("b-%d", i%numObjects))
+			}
+		}()
+	}
+
+	// Hammer Updates on all objects, then Delete even-indexed objects while readers hammer bounded Get.
+	for round := 1; round <= 10; round++ {
+		for i := range numObjects {
+			upd := latest[i].DeepCopyObject().(*TestKind)
+			upd.Value = fmt.Sprintf("v%d", round)
+			next, err := s.Update(context.Background(), upd)
+			require.NoError(t, err)
+			latest[i] = next.(*TestKind)
+		}
+	}
+	for i := 0; i < numObjects; i += 2 {
+		_, err := s.Delete(context.Background(), latest[i].DeepCopyObject().(*TestKind))
+		require.NoError(t, err)
+	}
+
+	close(stopReaders)
+	readerWG.Wait()
+
+	// After writers and readers settle, verify ZERO stale overwrites and ZERO ghost resurrections!
+	for i := range numObjects {
+		name := fmt.Sprintf("b-%d", i)
+		got, err := s.Get(context.Background(), "default", name)
+		if i%2 == 0 {
+			assert.Truef(t, apierrors.IsNotFound(err), "deleted object %s must not be resurrected as ghost", name)
+		} else {
+			require.NoErrorf(t, err, "live object %s must remain readable", name)
+			assert.Equalf(t, "v10", got.(*TestKind).Value, "live object %s must hold latest value, not stale overwrite", name)
+			assert.Equal(t, latest[i].ResourceVersion, got.GetResourceVersion())
+		}
+	}
+}

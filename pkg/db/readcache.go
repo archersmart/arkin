@@ -108,10 +108,10 @@ func (c *readCache) Len() int {
 }
 
 // Invalidate clears all cached entries and advances the cache generation so any
-// concurrent in-flight warm load cannot repopulate stale data.
+// concurrent in-flight warm load or bounded miss cannot repopulate stale data.
 func (c *readCache) Invalidate() {
-	c.gen.Add(1)
 	c.mu.Lock()
+	c.gen.Add(1)
 	c.loaded = false
 	c.complete = false
 	c.latestRev = 0
@@ -120,9 +120,9 @@ func (c *readCache) Invalidate() {
 	c.mu.Unlock()
 }
 
-// LoadSnapshot populates the cache from a full DB snapshot if no concurrent
-// Invalidate advanced the generation since expectedGen was sampled.
-func (c *readCache) LoadSnapshot(expectedGen uint64, latestRev int64, items []cacheEntry) bool {
+// LoadCurrentState populates the cache from a full DB current-state view if no
+// concurrent Invalidate advanced the generation since expectedGen was sampled.
+func (c *readCache) LoadCurrentState(expectedGen uint64, latestRev int64, resources []cacheEntry) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -134,17 +134,17 @@ func (c *readCache) LoadSnapshot(expectedGen uint64, latestRev int64, items []ca
 	clear(c.byNamespace)
 	c.latestRev = latestRev
 
-	complete := c.maxEntries == 0 || len(items) <= c.maxEntries
-	limit := len(items)
+	complete := c.maxEntries == 0 || len(resources) <= c.maxEntries
+	limit := len(resources)
 	if !complete {
 		// Retain the newest MaxEntriesPerKind entries by Revision Number.
 		limit = c.maxEntries
 	}
 
-	start := len(items) - limit
-	for i := start; i < len(items); i++ {
-		item := items[i]
-		c.putLocked(item)
+	start := len(resources) - limit
+	for i := start; i < len(resources); i++ {
+		res := resources[i]
+		c.putLocked(res)
 	}
 
 	c.loaded = true
@@ -158,6 +158,7 @@ func (c *readCache) ApplyWrite(rev int64, obj types.Object) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.gen.Add(1)
 	if !c.loaded {
 		return
 	}
@@ -173,7 +174,9 @@ func (c *readCache) ApplyWrite(rev int64, obj types.Object) {
 	}
 
 	key := cacheKey{namespace: entry.namespace, name: entry.name}
-	if _, exists := c.entries[key]; !exists && c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
+	if existing, exists := c.entries[key]; exists && existing.rev > rev {
+		return
+	} else if !exists && c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
 		c.evictOneLocked()
 		c.complete = false
 	}
@@ -185,6 +188,7 @@ func (c *readCache) ApplyDelete(rev int64, namespace, name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.gen.Add(1)
 	if !c.loaded {
 		return
 	}
@@ -196,13 +200,25 @@ func (c *readCache) ApplyDelete(rev int64, namespace, name string) {
 
 // PutBounded inserts an object fetched from DB after a miss when the cache is
 // operating in bounded (non-complete) mode under MaxEntriesPerKind.
-func (c *readCache) PutBounded(rev int64, obj types.Object) {
+// It rejects the write if any concurrent Update/Delete/Invalidate advanced gen
+// since expectedGen was captured before the DB read, or if a newer Revision is
+// already cached for this Resource.
+func (c *readCache) PutBounded(expectedGen uint64, rev int64, obj types.Object) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if !c.loaded || c.complete || c.maxEntries <= 0 {
 		return
 	}
+	if c.gen.Load() != expectedGen {
+		return
+	}
+
+	key := cacheKey{namespace: obj.GetNamespace(), name: obj.GetName()}
+	if existing, exists := c.entries[key]; exists && existing.rev >= rev {
+		return
+	}
+
 	if rev > c.latestRev {
 		c.latestRev = rev
 	}
@@ -213,7 +229,6 @@ func (c *readCache) PutBounded(rev int64, obj types.Object) {
 		name:      obj.GetName(),
 		obj:       obj.DeepCopyObject().(types.Object),
 	}
-	key := cacheKey{namespace: entry.namespace, name: entry.name}
 	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
 		c.evictOneLocked()
 	}
@@ -255,10 +270,10 @@ func (c *readCache) Get(namespace, name string, clusterScoped bool) (types.Objec
 	return nil, false, c.complete
 }
 
-// ListSnapshot returns live cached entries matching namespace (and optional
+// ListCurrentState returns live cached entries matching namespace (and optional
 // metadata.name filter) with rev > contAfter, sorted by Revision Number ASC.
-// ok is false when the cache cannot authoritatively serve the requested snapshot.
-func (c *readCache) ListSnapshot(namespace string, nameFilter *string, contRev, contAfter int64) ([]cacheEntry, int64, bool) {
+// ok is false when the cache cannot authoritatively serve the requested view.
+func (c *readCache) ListCurrentState(namespace string, nameFilter *string, contRev, contAfter int64) ([]cacheEntry, int64, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 

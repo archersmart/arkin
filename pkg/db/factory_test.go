@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -380,4 +381,113 @@ func TestStrategyNamespaceScoped(t *testing.T) {
 
 	assert.True(t, nsStrat.(*Strategy).NamespaceScoped())
 	assert.False(t, clusterStrat.(*Strategy).NamespaceScoped())
+}
+
+func TestSQLitePragmasAndBeginImmediate(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite pragma and BEGIN IMMEDIATE test")
+	}
+
+	t.Run("default safe pragmas and BEGIN IMMEDIATE on file DB", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "pragmas-default.db")
+		f, err := NewFactory(newTestScheme(), "sqlite://"+dbPath, WithDisableCompaction())
+		require.NoError(t, err)
+		t.Cleanup(f.Close)
+
+		var busyTimeout, cacheSize, tempStore int
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA cache_size").Scan(&cacheSize))
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA temp_store").Scan(&tempStore))
+		assert.Equal(t, 30000, busyTimeout, "default busy_timeout must be 30s (30000ms)")
+		assert.Equal(t, -16000, cacheSize, "default cache_size must be -16000 (~16MB)")
+		assert.Equal(t, 2, tempStore, "default temp_store must be MEMORY (2)")
+
+		// Reader pool must also inherit busy_timeout, cache_size, temp_store.
+		var rBusy, rCache, rTemp int
+		require.NoError(t, f.readSQLDB.QueryRow("PRAGMA busy_timeout").Scan(&rBusy))
+		require.NoError(t, f.readSQLDB.QueryRow("PRAGMA cache_size").Scan(&rCache))
+		require.NoError(t, f.readSQLDB.QueryRow("PRAGMA temp_store").Scan(&rTemp))
+		assert.Equal(t, 30000, rBusy)
+		assert.Equal(t, -16000, rCache)
+		assert.Equal(t, 2, rTemp)
+
+		// Verify writer BeginTx acquires RESERVED write lock immediately (BEGIN IMMEDIATE),
+		// not deferred: an independent connection with busy_timeout=0 trying BEGIN IMMEDIATE
+		// must fail immediately with SQLITE_BUSY before any statement executes in tx.
+		tx, err := f.SQLDB.BeginTx(context.Background(), nil)
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+
+		probeDB, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(0)")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = probeDB.Close() })
+
+		_, probeErr := probeDB.Exec("BEGIN IMMEDIATE")
+		require.Error(t, probeErr, "writer BeginTx must use BEGIN IMMEDIATE and hold write lock immediately")
+	})
+
+	t.Run("custom WithSQLitePragmas applies NORMAL synchronous and custom values", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "pragmas-custom.db")
+		f, err := NewFactory(newTestScheme(), "sqlite://"+dbPath,
+			WithDisableCompaction(),
+			WithSQLitePragmas(SQLitePragmas{
+				BusyTimeout:     10 * time.Second,
+				CacheSizeKB:     -8000,
+				TempStoreMemory: true,
+				Synchronous:     "NORMAL",
+			}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(f.Close)
+
+		var busyTimeout, cacheSize, tempStore, synchronous int
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA cache_size").Scan(&cacheSize))
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA temp_store").Scan(&tempStore))
+		require.NoError(t, f.SQLDB.QueryRow("PRAGMA synchronous").Scan(&synchronous))
+		assert.Equal(t, 10000, busyTimeout)
+		assert.Equal(t, -8000, cacheSize)
+		assert.Equal(t, 2, tempStore)
+		assert.Equal(t, 1, synchronous, "PRAGMA synchronous = NORMAL maps to 1")
+	})
+
+	t.Run("unsafe or invalid Synchronous value is rejected", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "pragmas-invalid.db")
+		_, err := NewFactory(newTestScheme(), "sqlite://"+dbPath,
+			WithDisableCompaction(),
+			WithSQLitePragmas(SQLitePragmas{Synchronous: "OFF"}),
+		)
+		require.Error(t, err)
+	})
+
+	t.Run(":memory: and PRAGMA query_only fault injection remain compatible with BEGIN IMMEDIATE", func(t *testing.T) {
+		f, err := NewFactory(newTestScheme(), "sqlite://:memory:", WithDisableCompaction())
+		require.NoError(t, err)
+		t.Cleanup(f.Close)
+
+		cs, err := f.NewDBStrategy(&TestKind{})
+		require.NoError(t, err)
+		_, err = cs.Create(context.Background(), &TestKind{
+			ObjectMeta: metav1.ObjectMeta{Name: "m1", Namespace: "default", UID: "uid-m1"},
+			Value:      "v1",
+		})
+		require.NoError(t, err)
+
+		// Fault injection: PRAGMA query_only = ON on Factory.SQLDB blocks writes while reads succeed.
+		_, err = f.SQLDB.Exec("PRAGMA query_only = ON")
+		require.NoError(t, err)
+
+		_, err = cs.Create(context.Background(), &TestKind{
+			ObjectMeta: metav1.ObjectMeta{Name: "m2", Namespace: "default", UID: "uid-m2"},
+		})
+		require.Error(t, err)
+
+		got, err := cs.Get(context.Background(), "default", "m1")
+		require.NoError(t, err)
+		assert.Equal(t, "v1", got.(*TestKind).Value)
+
+		list, err := cs.List(context.Background(), "default", storage.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, list.(*TestKindList).Items, 1)
+	})
 }

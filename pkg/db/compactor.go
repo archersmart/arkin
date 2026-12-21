@@ -12,6 +12,20 @@ import (
 
 const defaultSQLiteBatchYield = 5 * time.Millisecond
 
+// compactionPhase tracks a table's dirty state in the two-pass compaction cycle.
+type compactionPhase = int32
+
+const (
+	// compactionClean indicates no writes have occurred since the table was fully compacted.
+	compactionClean compactionPhase = 0
+	// compactionNeedsCompact indicates the Revision Watermark has advanced and one
+	// final purge/strip pass is required before returning to compactionClean.
+	compactionNeedsCompact compactionPhase = 1
+	// compactionNeedsWatermark indicates new writes landed and the table requires
+	// compaction plus Revision Watermark advancement.
+	compactionNeedsWatermark compactionPhase = 2
+)
+
 // compactor is a Factory-level unified compaction scheduler that iterates
 // registered dirty tables round-robin in a single goroutine. Idle tables are
 // skipped completely with zero SQL statements and zero write transactions.
@@ -224,7 +238,7 @@ func (c *compactor) retainTable(ctx context.Context, ts *tableState, now time.Ti
 		return false
 	}
 	if purgedRows > 0 {
-		klog.Infof("retention purged %q: %d records", ts.tableName, purgedRows)
+		klog.Infof("retention purged %q: %d revisions", ts.tableName, purgedRows)
 		return true
 	}
 	return false
@@ -255,7 +269,7 @@ func (c *compactor) RunOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if ts.dirty.Load() == 0 {
+		if ts.dirty.Load() == compactionClean {
 			continue
 		}
 		if compacted := c.compactTable(ctx, ts); compacted && c.batchYield > 0 {
@@ -268,12 +282,12 @@ func (c *compactor) RunOnce(ctx context.Context) {
 
 func (c *compactor) compactTable(ctx context.Context, ts *tableState) bool {
 	// Atomically claim the current dirty phase before running compaction so any
-	// concurrent write arriving during compaction bumps dirty back to 2.
+	// concurrent write arriving during compaction bumps dirty back to compactionNeedsWatermark.
 	var updateWatermark bool
 	switch {
-	case ts.dirty.CompareAndSwap(2, 1):
+	case ts.dirty.CompareAndSwap(compactionNeedsWatermark, compactionNeedsCompact):
 		updateWatermark = true
-	case ts.dirty.CompareAndSwap(1, 0):
+	case ts.dirty.CompareAndSwap(compactionNeedsCompact, compactionClean):
 		updateWatermark = false
 	default:
 		return false
@@ -281,9 +295,9 @@ func (c *compactor) compactTable(ctx context.Context, ts *tableState) bool {
 
 	restoreDirty := func() {
 		if updateWatermark {
-			ts.dirty.Store(2)
+			ts.dirty.Store(compactionNeedsWatermark)
 		} else {
-			ts.dirty.CompareAndSwap(0, 1)
+			ts.dirty.CompareAndSwap(compactionClean, compactionNeedsCompact)
 		}
 	}
 

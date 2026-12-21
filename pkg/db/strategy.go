@@ -9,7 +9,6 @@ import (
 	"iter"
 	"math/rand/v2"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,8 +86,7 @@ func (ts *tableState) newObj() types.Object {
 	return ts.objTemplate.DeepCopyObject().(types.Object)
 }
 
-func (ts *tableState) decodeRecord(rec record) (watch.Event, error) {
-	obj := ts.newObj()
+func decodeRecordEvent(obj types.Object, rec record) (watch.Event, error) {
 	if err := rec.Unmarshal(obj); err != nil {
 		return watch.Event{}, err
 	}
@@ -100,6 +98,10 @@ func (ts *tableState) decodeRecord(rec record) (watch.Event, error) {
 	default:
 		return watch.Event{Type: watch.Modified, Object: obj}, nil
 	}
+}
+
+func (ts *tableState) decodeRecord(rec record) (watch.Event, error) {
+	return decodeRecordEvent(ts.newObj(), rec)
 }
 
 func (ts *tableState) triggerPeerSync() {
@@ -226,7 +228,7 @@ func (ts *tableState) waitChange() <-chan struct{} {
 }
 
 func (ts *tableState) markDirty() {
-	ts.dirty.Store(2)
+	ts.dirty.Store(compactionNeedsWatermark)
 }
 
 func (ts *tableState) incReadCacheHit() {
@@ -280,13 +282,13 @@ func (ts *tableState) ensureCacheLoaded(ctx context.Context) (loadedFromDB bool,
 		return true, err
 	}
 
-	items := make([]cacheEntry, 0, len(records))
+	resources := make([]cacheEntry, 0, len(records))
 	for _, rec := range records {
 		obj := ts.newObj()
 		if err := rec.Unmarshal(obj); err != nil {
 			return true, err
 		}
-		items = append(items, cacheEntry{
+		resources = append(resources, cacheEntry{
 			rev:       rec.id,
 			namespace: rec.namespace,
 			name:      rec.name,
@@ -294,7 +296,7 @@ func (ts *tableState) ensureCacheLoaded(ctx context.Context) (loadedFromDB bool,
 		})
 	}
 
-	ts.cache.LoadSnapshot(gen, meta.ListID, items)
+	ts.cache.LoadCurrentState(gen, meta.ListID, resources)
 	return true, nil
 }
 
@@ -359,35 +361,51 @@ func inspectObjectTemplates(scheme *runtime.Scheme, gvk schema.GroupVersionKind)
 	return objTemplate.(types.Object), objListTemplate.(types.ObjectList), fieldNames, indexFields, namespaceScoped, nil
 }
 
-func newTableState(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.GroupVersionKind, objTemplate types.Object, tableName string, fieldNames, indexFields []string, clusterScoped, postgres bool, listener *Listener, originID string, ringSize int, compactionReady bool) (*tableState, error) {
+type tableStateConfig struct {
+	sqlDB           *sql.DB
+	readSQLDB       *sql.DB
+	gvk             schema.GroupVersionKind
+	objTemplate     types.Object
+	tableName       string
+	fieldNames      []string
+	indexFields     []string
+	clusterScoped   bool
+	postgres        bool
+	listener        *Listener
+	originID        string
+	ringSize        int
+	compactionReady bool
+}
+
+func newTableState(ctx context.Context, cfg tableStateConfig) (*tableState, error) {
 	newDB := db{
-		sqlDB:           sqlDB,
-		readSQLDB:       readSQLDB,
-		stmt:            statements.New(tableName, fieldNames, postgres),
-		gvk:             gvk,
-		notify:          listener != nil,
-		originID:        originID,
-		clusterScoped:   clusterScoped,
-		compactionReady: compactionReady,
+		sqlDB:           cfg.sqlDB,
+		readSQLDB:       cfg.readSQLDB,
+		stmt:            statements.New(cfg.tableName, cfg.fieldNames, cfg.postgres),
+		gvk:             cfg.gvk,
+		notify:          cfg.listener != nil,
+		originID:        cfg.originID,
+		clusterScoped:   cfg.clusterScoped,
+		compactionReady: cfg.compactionReady,
 	}
 
-	if err := newDB.migrate(ctx, fieldNames, indexFields); err != nil {
+	if err := newDB.migrate(ctx, cfg.fieldNames, cfg.indexFields); err != nil {
 		return nil, err
 	}
 
 	ts := &tableState{
-		tableName:   tableName,
-		gvkKind:     gvk.Kind,
+		tableName:   cfg.tableName,
+		gvkKind:     cfg.gvk.Kind,
 		db:          newDB,
-		gvkStr:      gvk.String(),
-		postgres:    postgres,
-		objTemplate: objTemplate,
-		ring:        newWatchRing(ringSize),
+		gvkStr:      cfg.gvk.String(),
+		postgres:    cfg.postgres,
+		objTemplate: cfg.objTemplate,
+		ring:        newWatchRing(cfg.ringSize),
 		broadcast:   make(chan struct{}),
-		listener:    listener,
+		listener:    cfg.listener,
 	}
 
-	if listener != nil {
+	if cfg.listener != nil {
 		peerCtx, peerCancel := context.WithCancel(context.Background())
 		ts.peerSyncCh = make(chan struct{}, 1)
 		ts.peerCancel = peerCancel
@@ -396,7 +414,7 @@ func newTableState(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 
 		// A peer notification wakes a single per-table loader that populates the
 		// ring buffer once and fans out to all local watches.
-		ts.unregister = listener.Register(tableName, ts.triggerPeerSync)
+		ts.unregister = cfg.listener.Register(cfg.tableName, ts.triggerPeerSync)
 	}
 
 	return ts, nil
@@ -435,7 +453,20 @@ func newDBStrategy(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 		return nil, err
 	}
 
-	ts, err := newTableState(ctx, sqlDB, readSQLDB, gvk, objTemplate, tableName, fieldNames, indexFields, !namespaceScoped, postgres, listener, "", defaultWatchRingSize, compactionReady)
+	ts, err := newTableState(ctx, tableStateConfig{
+		sqlDB:           sqlDB,
+		readSQLDB:       readSQLDB,
+		gvk:             gvk,
+		objTemplate:     objTemplate,
+		tableName:       tableName,
+		fieldNames:      fieldNames,
+		indexFields:     indexFields,
+		clusterScoped:   !namespaceScoped,
+		postgres:        postgres,
+		listener:        listener,
+		ringSize:        defaultWatchRingSize,
+		compactionReady: compactionReady,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -576,6 +607,9 @@ func (s *Strategy) Get(ctx context.Context, namespace, name string) (types.Objec
 		if !loadedFromDB {
 			s.state.incReadCacheMiss()
 		}
+		// Capture cache generation before hitting the DB so PutBounded rejects
+		// storing a stale snapshot if any concurrent Update/Delete/Invalidate lands.
+		gen := s.state.cache.gen.Load()
 		rec, err := s.db.get(ctx, namespace, name)
 		if err != nil {
 			return nil, err
@@ -584,7 +618,7 @@ func (s *Strategy) Get(ctx context.Context, namespace, name string) (types.Objec
 		if err := rec.Unmarshal(result); err != nil {
 			return nil, err
 		}
-		s.state.cache.PutBounded(rec.id, result)
+		s.state.cache.PutBounded(gen, rec.id, result)
 		return result, nil
 	}
 
@@ -797,17 +831,9 @@ func (s *Strategy) tryListFromCache(ctx context.Context, namespace string, opts 
 	}
 
 	if opts.Predicate.Continue != "" {
-		cRevStr, cAfterStr, ok := strings.Cut(opts.Predicate.Continue, ":")
-		if !ok || cRevStr == "" || cAfterStr == "" {
-			return nil, false, fmt.Errorf("invalid continue token %q", opts.Predicate.Continue)
-		}
-		contRev, err = strconv.ParseInt(cRevStr, 10, 64)
+		contRev, contAfter, err = parseContinueToken(opts.Predicate.Continue)
 		if err != nil {
-			return nil, false, fmt.Errorf("invalid continue token %q, failed to parse revision: %w", opts.Predicate.Continue, err)
-		}
-		contAfter, err = strconv.ParseInt(cAfterStr, 10, 64)
-		if err != nil {
-			return nil, false, fmt.Errorf("invalid continue token %q, failed to parse: %w", opts.Predicate.Continue, err)
+			return nil, false, err
 		}
 	}
 
@@ -826,7 +852,7 @@ func (s *Strategy) tryListFromCache(ctx context.Context, namespace string, opts 
 	)
 
 	if opts.Predicate.Continue != "" {
-		entries, latestRev, ok = s.state.cache.ListSnapshot(namespace, getName(opts), contRev, contAfter)
+		entries, latestRev, ok = s.state.cache.ListCurrentState(namespace, getName(opts), contRev, contAfter)
 		if !ok {
 			s.state.incReadCacheMiss()
 			return nil, false, nil
@@ -837,7 +863,7 @@ func (s *Strategy) tryListFromCache(ctx context.Context, namespace string, opts 
 		if err != nil {
 			return nil, false, err
 		}
-		entries, latestRev, ok = s.state.cache.ListSnapshot(namespace, getName(opts), 0, 0)
+		entries, latestRev, ok = s.state.cache.ListCurrentState(namespace, getName(opts), 0, 0)
 		if !ok {
 			if !loadedFromDB {
 				s.state.incReadCacheMiss()
@@ -956,18 +982,7 @@ func toWatchEventError(err error) watch.Event {
 }
 
 func (s *Strategy) toWatchEvent(rec record) (watch.Event, error) {
-	obj := s.New()
-	if err := rec.Unmarshal(obj); err != nil {
-		return watch.Event{}, err
-	}
-	switch {
-	case rec.created == 1:
-		return watch.Event{Type: watch.Added, Object: obj}, nil
-	case rec.deleted == 1:
-		return watch.Event{Type: watch.Deleted, Object: obj}, nil
-	default:
-		return watch.Event{Type: watch.Modified, Object: obj}, nil
-	}
+	return decodeRecordEvent(s.New(), rec)
 }
 
 func (s *Strategy) broadcastChange() {
@@ -1012,7 +1027,7 @@ func (s *Strategy) streamWatch(ctx context.Context, namespace string, opts stora
 	defer close(ch)
 
 	var bookmarks <-chan time.Time
-	if opts.ProgressNotify {
+	if opts.ProgressNotify || opts.Predicate.AllowWatchBookmarks {
 		ticker := time.NewTicker(watchBookmarkInterval)
 		defer ticker.Stop()
 		bookmarks = ticker.C

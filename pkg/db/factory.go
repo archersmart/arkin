@@ -89,6 +89,8 @@ type Factory struct {
 	compactor        *compactor
 	originID         string
 	opts             factoryOptions
+	writerWait       *poolWaitTracker
+	readerWait       *poolWaitTracker
 
 	compactionMu    sync.Mutex
 	compactionReady bool
@@ -129,7 +131,38 @@ func isSQLiteMemoryDSN(rawDSN string) bool {
 	return false
 }
 
-func sqliteReaderDSN(rawDSN string) string {
+func validateSQLiteSynchronous(raw string) (string, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", "NORMAL", "FULL", "EXTRA", "1", "2", "3":
+		return trimmed, nil
+	default:
+		return "", fmt.Errorf("invalid or unsafe SQLite synchronous mode %q (supported: NORMAL, FULL, EXTRA)", raw)
+	}
+}
+
+func sqliteDSNHasPragma(rawDSN, pragmaName string) bool {
+	_, queryPart, hasQuery := strings.Cut(rawDSN, "?")
+	if !hasQuery {
+		return false
+	}
+	params, err := url.ParseQuery(queryPart)
+	if err != nil {
+		return false
+	}
+	lowerName := strings.ToLower(pragmaName)
+	for _, p := range params["_pragma"] {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), lowerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func sqliteWriterDSN(rawDSN string) string {
+	if strings.TrimSpace(rawDSN) == "" {
+		return rawDSN
+	}
 	pathPart, queryPart, hasQuery := strings.Cut(rawDSN, "?")
 	params := url.Values{}
 	if hasQuery {
@@ -137,30 +170,61 @@ func sqliteReaderDSN(rawDSN string) string {
 			params = parsed
 		}
 	}
-	// Avoid write-oriented mode parameters if caller passed them.
-	if modes := params["mode"]; len(modes) > 0 {
-		params.Set("mode", "ro")
+	// Default write transactions to BEGIN IMMEDIATE so concurrent writers never
+	// fail immediately with SQLITE_BUSY during a deferred lock upgrade.
+	if !params.Has("_txlock") {
+		params.Set("_txlock", "immediate")
 	}
-	params.Add("_pragma", "query_only(ON)")
-	params.Add("_pragma", "busy_timeout(5000)")
-	params.Add("_pragma", "temp_store(MEMORY)")
 	return pathPart + "?" + params.Encode()
 }
 
-func configureSQLiteWriter(sqlDB *sql.DB, isMemory bool) (walActive bool) {
+func sqliteReaderDSN(rawDSN string, pragmas SQLitePragmas) string {
+	pathPart, queryPart, hasQuery := strings.Cut(rawDSN, "?")
+	params := url.Values{}
+	if hasQuery {
+		if parsed, err := url.ParseQuery(queryPart); err == nil {
+			params = parsed
+		}
+	}
+	// Avoid write-oriented mode or txlock parameters if caller passed them.
+	if modes := params["mode"]; len(modes) > 0 {
+		params.Set("mode", "ro")
+	}
+	params.Del("_txlock")
+	params.Add("_pragma", "query_only(ON)")
+	if pragmas.BusyTimeout > 0 {
+		params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", pragmas.BusyTimeout.Milliseconds()))
+	}
+	if pragmas.CacheSizeKB != 0 {
+		params.Add("_pragma", fmt.Sprintf("cache_size(%d)", pragmas.CacheSizeKB))
+	}
+	if pragmas.TempStoreMemory {
+		params.Add("_pragma", "temp_store(MEMORY)")
+	}
+	return pathPart + "?" + params.Encode()
+}
+
+func configureSQLiteWriter(sqlDB *sql.DB, isMemory bool, rawDSN string, pragmas SQLitePragmas, pragmasExplicit bool, syncMode string) (walActive bool) {
 	sqlDB.SetConnMaxLifetime(0)
 	sqlDB.SetMaxIdleConns(1)
 	sqlDB.SetMaxOpenConns(1)
 
+	if pragmas.BusyTimeout > 0 && (pragmasExplicit || !sqliteDSNHasPragma(rawDSN, "busy_timeout")) {
+		_, _ = sqlDB.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", pragmas.BusyTimeout.Milliseconds()))
+	}
+	if pragmas.CacheSizeKB != 0 {
+		_, _ = sqlDB.Exec(fmt.Sprintf("PRAGMA cache_size = %d", pragmas.CacheSizeKB))
+	}
+	if pragmas.TempStoreMemory {
+		_, _ = sqlDB.Exec("PRAGMA temp_store = MEMORY")
+	}
+	if syncMode != "" {
+		_, _ = sqlDB.Exec("PRAGMA synchronous = " + syncMode)
+	}
+
 	if isMemory {
 		return false
 	}
-
-	var busyTimeout int
-	if err := sqlDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err == nil && busyTimeout == 0 {
-		_, _ = sqlDB.Exec("PRAGMA busy_timeout = 5000")
-	}
-	_, _ = sqlDB.Exec("PRAGMA temp_store = MEMORY")
 
 	var journalMode string
 	if err := sqlDB.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err == nil {
@@ -172,8 +236,8 @@ func configureSQLiteWriter(sqlDB *sql.DB, isMemory bool) (walActive bool) {
 	return walActive
 }
 
-func openSQLiteReaderPool(rawDSN string, poolSize int) (*sql.DB, error) {
-	readerDSN := sqliteReaderDSN(rawDSN)
+func openSQLiteReaderPool(rawDSN string, poolSize int, pragmas SQLitePragmas) (*sql.DB, error) {
+	readerDSN := sqliteReaderDSN(rawDSN, pragmas)
 	readDB, err := sql.Open("sqlite", readerDSN)
 	if err != nil {
 		return nil, err
@@ -198,10 +262,12 @@ func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Fac
 	}
 
 	f := &Factory{
-		schema:   schema,
-		originID: generateOriginID(),
-		opts:     cfg,
-		tables:   make(map[string]*tableState),
+		schema:     schema,
+		originID:   generateOriginID(),
+		opts:       cfg,
+		tables:     make(map[string]*tableState),
+		writerWait: &poolWaitTracker{},
+		readerWait: &poolWaitTracker{},
 	}
 
 	var (
@@ -209,13 +275,19 @@ func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Fac
 		postgres               bool
 		skipDefaultTransaction bool
 		sqliteRawDSN           string
+		sqliteSyncMode         string
 	)
 	switch {
 	case strings.HasPrefix(dsn, "sqlite://"):
+		var err error
+		sqliteSyncMode, err = validateSQLiteSynchronous(cfg.sqlitePragmas.Synchronous)
+		if err != nil {
+			return nil, err
+		}
 		// One process, so the in process broadcast already covers every write.
 		skipDefaultTransaction = true
 		sqliteRawDSN = strings.TrimPrefix(dsn, "sqlite://")
-		gdb = sqlite.Open(sqliteRawDSN)
+		gdb = sqlite.Open(sqliteWriterDSN(sqliteRawDSN))
 	case strings.HasPrefix(dsn, "postgresql://"):
 		dsn = strings.Replace(dsn, "postgresql://", "postgres://", 1)
 		fallthrough
@@ -248,9 +320,9 @@ func NewFactory(schema *runtime.Scheme, dsn string, opts ...FactoryOption) (*Fac
 		sqlDB.SetMaxOpenConns(maxConnections)
 	} else {
 		isMem := isSQLiteMemoryDSN(sqliteRawDSN)
-		walActive := configureSQLiteWriter(sqlDB, isMem)
+		walActive := configureSQLiteWriter(sqlDB, isMem, sqliteRawDSN, cfg.sqlitePragmas, cfg.sqlitePragmasSet, sqliteSyncMode)
 		if !isMem && walActive && !cfg.disableReaderPool {
-			if rdb, err := openSQLiteReaderPool(sqliteRawDSN, cfg.readerPoolSize); err == nil {
+			if rdb, err := openSQLiteReaderPool(sqliteRawDSN, cfg.readerPoolSize, cfg.sqlitePragmas); err == nil {
 				readSQLDB = rdb
 			} else {
 				logrus.Warnf("Failed to open SQLite WAL reader pool, falling back to writer pool: %v", err)
@@ -410,6 +482,11 @@ func (f *Factory) ensureCompactionTable(ctx context.Context) error {
 	if _, err := f.SQLDB.ExecContext(ctx, statements.CreateCompactionTableSQL(f.postgres)); err != nil {
 		return err
 	}
+	if f.postgres {
+		if err := ensurePostgresColumnBigIntOnDB(ctx, f.SQLDB, "compaction", "id"); err != nil {
+			return err
+		}
+	}
 	f.compactionReady = true
 	return nil
 }
@@ -469,13 +546,30 @@ func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, er
 		}), nil
 	}
 
-	ts, err := newTableState(ctx, f.SQLDB, f.readSQLDB, gvk, objTemplate, tableName, fieldNames, indexFields, !namespaceScoped, f.postgres, f.listener, f.originID, f.opts.watchRingSize, true)
+	ts, err := newTableState(ctx, tableStateConfig{
+		sqlDB:           f.SQLDB,
+		readSQLDB:       f.readSQLDB,
+		gvk:             gvk,
+		objTemplate:     objTemplate,
+		tableName:       tableName,
+		fieldNames:      fieldNames,
+		indexFields:     indexFields,
+		clusterScoped:   !namespaceScoped,
+		postgres:        f.postgres,
+		listener:        f.listener,
+		originID:        f.originID,
+		ringSize:        f.opts.watchRingSize,
+		compactionReady: true,
+	})
 	if err != nil {
 		f.tablesMu.Unlock()
 		return nil, err
 	}
 	ts.metrics = f.opts.metrics
 	ts.db.metrics = f.opts.metrics
+	ts.db.slowQueryThreshold = f.opts.slowQueryThreshold
+	ts.db.writerWait = f.writerWait
+	ts.db.readerWait = f.readerWait
 	if f.opts.readCache.enabledFor(tableName, gvk.Kind) {
 		ts.cache = newReadCache(f.opts.readCache.MaxEntriesPerKind)
 	}
