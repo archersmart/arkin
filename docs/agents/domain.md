@@ -1,36 +1,35 @@
 # Domain Docs
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+How engineering skills read this repo's domain documentation before exploring code.
 
 ## Before exploring, read these
 
-- **`GLOSSARY.md`** at the repo root, or
-- **`GLOSSARY-MAP.md`** at the repo root if it exists: it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- **`GLOSSARY.md`** at the repo root, or **`GLOSSARY-MAP.md`** if it exists. Read each glossary relevant to the topic.
+- **`docs/adr/`**: Read ADRs that touch the area you plan to change.
 
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
+If any file does not exist, proceed silently. Do not flag its absence or suggest creating it upfront. `/domain-modeling` creates these files only when terms or decisions crystallize.
 
 ## File structure
 
-Single-context repo (most repos):
+Single-context repo:
 
 ```text
 /
 ├── GLOSSARY.md
 ├── docs/adr/
-│   ├── 0001-three-layer-kinm-compatibility.md
+│   ├── 0001-three-layer-compatibility.md
 │   └── 0002-opt-in-read-cache-for-direct-sql-safety.md
 └── pkg/
 ```
 
 ## Use the glossary's vocabulary
 
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids.
+Use the exact terms in `GLOSSARY.md` across issue titles, refactors, hypotheses, and tests. Do not drift to avoided synonyms.
 
-If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+If a needed concept is missing from the glossary, reconsider your phrasing or note the gap for `/domain-modeling`.
 
 ## Flag ADR conflicts
 
-If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
+If your proposal contradicts an existing ADR, call it out directly instead of overriding it silently:
 
 > _Contradicts ADR-0001 (three-layer compatibility), but worth reopening because…_

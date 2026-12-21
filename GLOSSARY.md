@@ -2,42 +2,42 @@
 
 # Arkin
 
-Arkin is an embedded Kubernetes-style resource storage and API plane for local desktop and cloud deployments. It preserves full wire, schema, and package compatibility with `kinm` while delivering order-of-magnitude gains in read throughput, watch efficiency, startup speed, and reliability.
+Arkin is an embedded Kubernetes-style resource storage engine and API server. It runs on desktop SQLite and cloud PostgreSQL with high read speed, low idle load, and strict consistency.
 
 ## Language
 
 **Resource**:
-A Kubernetes-style domain object uniquely identified by its Group-Version-Kind, Namespace, and Name.
+A Kubernetes-style object identified by its Group-Version-Kind, Namespace, and Name.
 _Avoid_: Entity, Item, Record
 
 **Revision**:
-An immutable, append-only entry representing a single state transition of a **Resource**, assigned a monotonically increasing **Revision Number**.
+An immutable entry that records one state change of a **Resource**. Each **Revision** has a unique **Revision Number**.
 _Avoid_: Row, Snapshot, Version
 
 **Revision Number**:
-A strictly monotonic identifier that orders every **Revision** within a **Resource** collection and serves as the cursor for consistent reads and **Watch Stream** resumption.
+A strictly increasing number that orders every **Revision** in a **Resource** table. Clients use it as a cursor for reads and **Watch Stream** resumes.
 _Avoid_: ID, Sequence, Version Number
 
 **Revision Watermark**:
-The highest **Revision Number** through which historical compaction has completed; any historical query or **Watch Stream** requesting state older than this boundary must fail with `410 Gone`.
+The highest **Revision Number** already compacted. Any historical read or **Watch Stream** older than this boundary fails with `410 Gone`.
 _Avoid_: Compaction ID, Floor, GC Cursor
 
 **Tombstone**:
-A terminal **Revision** recording that a **Resource** has been deleted; it remains observable to active **Watch Stream** consumers until it passes the **Revision Watermark** and is physically purged.
+A final **Revision** that marks a **Resource** as deleted. Active **Watch Stream** consumers can see it until it passes the **Revision Watermark** and gets removed.
 _Avoid_: Delete Marker, Soft-Delete Row
 
 **Watch Stream**:
-An ordered subscription channel delivering live **Resource** mutations to a consumer starting from a chosen **Revision Number**.
+An ordered stream that sends live **Resource** changes to a client from a chosen **Revision Number**.
 _Avoid_: Listener, Subscription, Poll Loop
 
 **Projection Field**:
-A queryable attribute extracted from a **Resource** and stored alongside its **Revision** to enable indexed filtering and ordering.
+A queryable field extracted from a **Resource** and stored beside its **Revision** for indexed filtering and sorting.
 _Avoid_: Extra Column, Field Name
 
 **Read Cache**:
-An in-memory current-state view of **Resource** objects maintained in single-process topologies with write-through consistency for engine-mediated writes.
+An in-memory current-state view of **Resource** objects for single-process setups. Engine writes update it immediately for read-your-own-writes consistency.
 _Avoid_: Informer Cache, Memory Store
 
 **Direct Loopback**:
-An in-process transport path that delivers same-process requests straight to the embedded API handler without traversing local TCP sockets or TLS encryption.
+An in-process path that sends same-process calls straight to the embedded API handler. It skips local TCP sockets and TLS encryption.
 _Avoid_: In-Memory HTTP, Fake Client

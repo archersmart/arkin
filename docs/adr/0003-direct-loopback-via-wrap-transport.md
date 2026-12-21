@@ -6,17 +6,17 @@ status: accepted
 
 # Direct Loopback by Default via `WrapTransport`
 
-`arkin` enables **Direct Loopback** by default on `Server.Loopback` (`*rest.Config`) via `Loopback.WrapTransport`, dispatching same-process requests (including streaming **Watch Stream** responses) directly to the embedded APIServer `http.Handler` without local TCP or TLS overhead, while keeping the real `127.0.0.1` HTTPS listener and `Host`/`BearerToken`/`CAData` intact, and offering `DisableDirectLoopback` to force network loopback.
+Arkin enables **Direct Loopback** by default on `Server.Loopback` through `Loopback.WrapTransport`. Same-process calls, including streaming **Watch Stream** requests, go straight to the embedded API handler without TCP or TLS overhead. The live `127.0.0.1` HTTPS listener and `Host`, `BearerToken`, and `CAData` stay intact. Callers can set `DisableDirectLoopback` to force real network loopback.
 
 ## Considered Options
 
-- **Set `Loopback.Transport` directly and clear `TLSClientConfig`**: `client-go` forbids setting both `Transport` and `TLSClientConfig`; clearing `CAData` breaks callers that derive kubeconfigs or inspect TLS fields on `Loopback`.
-- **Disable Direct Loopback by default and introduce a separate client constructor**: Safe, but prevents zero-code-change adopters (`kclient.NewWithWatch(Loopback)`, `nah.NewRouter(Loopback)`, `rest.HTTPClientFor(Loopback)`) from benefiting out of the box.
-- **Enable by default via `WrapTransport` while preserving HTTPS and credentials (chosen)**: `rest.HTTPClientFor` natively invokes `WrapTransport` without conflicting with `TLSClientConfig`, keeping `Loopback.Host`, `BearerToken`, `CAData`, and external `kubectl`/`k9s` access working identically.
+- **Set `Loopback.Transport` directly and clear `TLSClientConfig`**: `client-go` rejects configs that set both fields. Clearing `CAData` breaks callers that build kubeconfigs or inspect TLS settings.
+- **Disable Direct Loopback by default and add a new client helper**: Safe, but zero-code adopters (`kclient.NewWithWatch(Loopback)`, `nah.NewRouter(Loopback)`, `rest.HTTPClientFor(Loopback)`) miss the speedup.
+- **Enable via `WrapTransport` while keeping HTTPS and credentials (chosen)**: `rest.HTTPClientFor` calls `WrapTransport` natively without touching `TLSClientConfig`. External tools like `kubectl` and `k9s` keep using the real HTTPS port.
 
 ## Consequences
 
-- All same-process `kclient`, `nah` informer, and `rest.HTTPClientFor(Loopback)` traffic automatically bypasses loopback TCP/TLS.
-- To preserve real HTTP boundary semantics, **Direct Loopback** isolates the server handler's `context.Context` values from caller `context.Value` entries while bridging cancellation and deadlines via `context.AfterFunc`.
-- Streaming `Watch` uses `io.Pipe`, `http.Flusher`, and `http.CloseNotifier` with bidirectional cancellation so closing the response body or cancelling the request never deadlocks or leaks goroutines.
-- Network/TLS integration tests can set `DisableDirectLoopback: true` to exercise real loopback HTTPS.
+- Same-process `kclient`, `nah`, and `rest.HTTPClientFor(Loopback)` traffic skips TCP and TLS automatically.
+- **Direct Loopback** isolates server handler context values from caller `context.Value` entries to match real HTTP boundaries. Cancellation and deadlines still propagate via `context.AfterFunc`.
+- Streaming Watch uses `io.Pipe`, `http.Flusher`, and `http.CloseNotifier` with bidirectional cancel so closing or cancelling never leaks goroutines.
+- Network and TLS tests can set `DisableDirectLoopback: true` to exercise real loopback HTTPS.

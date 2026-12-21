@@ -6,15 +6,15 @@ status: accepted
 
 # Opt-In Read Cache for Direct-SQL Safety
 
-`arkin` keeps cross-request in-memory **Read Cache** disabled by default—routing `Get` and `List` to the optimized indexed SQL engine while enabling the zero-staleness **Watch Stream** ring-buffer fanout by default—and exposes an explicit opt-in `WithReadCache` option (with per-Kind inclusion/exclusion lists and `Factory.Invalidate` hooks).
+Arkin disables cross-request in-memory **Read Cache** by default. `Get` and `List` read from the indexed SQL engine, while the zero-staleness **Watch Stream** ring buffer runs by default. Callers enable **Read Cache** explicitly with `WithReadCache`, per-Kind filters, and `Factory.Invalidate`.
 
 ## Considered Options
 
-- **Enable in-memory Read Cache globally by default on single-process SQLite**: Delivers sub-microsecond `Get`/`List` out of the box, but `archer` production paths (`channelreceipts` in-place gzip archival and physical retention purges, `resourceevents` physical purges) and multiple unit tests execute `UPDATE`/`DELETE` directly on `Factory.SQLDB`, bypassing `arkin` writes and causing stale or ghost cache reads.
-- **Attach SQLite triggers or SQL interception hooks to detect external writes automatically**: Under pure-Go SQLite (`glebarez/sqlite` / `modernc.org/sqlite`), table-level trigger DDL or wrapper drivers intrude on table definitions, add write latency and debugging complexity, and still miss edge-case cross-connection or test mutations.
-- **Safe direct-SQL default + opt-in per-Kind Read Cache (chosen)**: Day-1 zero-code adoption receives full indexed SQL, dedicated `get`, zero idle polling, WAL reader pool, Direct Loopback, and Watch fanout with zero staleness risk; callers opt into `WithReadCache` (excluding direct-SQL-mutated Kinds or calling `Factory.Invalidate`) to unlock 100×–200× hot-read throughput.
+- **Enable Read Cache for all Kinds by default on SQLite**: This makes every read fast right away. However, upstream code and tests run `UPDATE` and `DELETE` directly on `Factory.SQLDB`. Bypassing the engine would serve stale data or deleted ghost objects.
+- **Use SQLite triggers or SQL hooks to catch external writes**: Triggers add intrusive DDL to pure-Go SQLite (`glebarez/sqlite`). They slow down writes, complicate debugging, and still miss edge-case mutations.
+- **Safe SQL default plus opt-in per-Kind Read Cache (chosen)**: Zero-code adoption gets indexed SQL, dedicated `get`, zero idle polling, WAL reader pools, Direct Loopback, and Watch fanout with zero stale reads. Callers opt into `WithReadCache` and exclude direct-SQL tables (or call `Invalidate`) to unlock sub-microsecond hot reads.
 
 ## Consequences
 
-- Replacing `kinm` with zero business-code edits can never introduce cache staleness from external direct-SQL mutations.
-- **Read Cache** applies to single-process or explicitly controlled write topologies; historical point-in-time `List` queries specifying a **Revision Number** always bypass the cache and hit storage directly for strict version accuracy and `410 Gone` semantics.
+- Zero-code adoption never hits cache staleness from external direct-SQL writes.
+- Use **Read Cache** only in single-process or controlled-write setups. Historical `List` queries with a specific **Revision Number** always bypass the cache to guarantee exact snapshots and `410 Gone` checks.
