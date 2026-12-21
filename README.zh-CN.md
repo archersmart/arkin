@@ -136,12 +136,7 @@ make bench          # 运行 54-CRD 基准测试
 
 ---
 
-## 文档导航
+## 相关文档
 
-- **产品需求文档（PRD）**：[English](docs/PRD.md) | [简体中文](docs/zh-CN/PRD.md)
-- **领域词汇表**：[English](GLOSSARY.md) | [简体中文](GLOSSARY.zh-CN.md)
-- **架构决策记录（ADR）**：
-  - ADR-0001 三层兼容契约：[EN](docs/adr/0001-three-layer-compatibility.md) | [ZH](docs/zh-CN/adr/0001-three-layer-compatibility.md)
-  - ADR-0002 按需开启 Read Cache：[EN](docs/adr/0002-opt-in-read-cache-for-direct-sql-safety.md) | [ZH](docs/zh-CN/adr/0002-opt-in-read-cache-for-direct-sql-safety.md)
-  - ADR-0003 默认启用 Direct Loopback：[EN](docs/adr/0003-direct-loopback-via-wrap-transport.md) | [ZH](docs/zh-CN/adr/0003-direct-loopback-via-wrap-transport.md)
-  - ADR-0004 SQLite 写池复用与 WAL 读池：[EN](docs/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md) | [ZH](docs/zh-CN/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md)
+- [产品需求文档（PRD）](docs/zh-CN/PRD.md)
+- [领域词汇表](GLOSSARY.zh-CN.md)
