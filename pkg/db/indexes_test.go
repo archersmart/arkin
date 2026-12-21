@@ -159,11 +159,11 @@ func TestQueryByFieldsLiveRowsOrderingAndKeysetPagination(t *testing.T) {
 	require.NoError(t, err)
 
 	page2Obj, err := s.QueryByFields(ctx, FieldQueryOptions{
-		Namespace: "ns-1",
-		Equals:    map[string]string{"spec.newValue": "group-a"},
-		Desc:      true,
-		AfterID:   afterID,
-		Limit:     2,
+		Namespace:     "ns-1",
+		Equals:        map[string]string{"spec.newValue": "group-a"},
+		Desc:          true,
+		AfterRevision: afterID,
+		Limit:         2,
 	})
 	require.NoError(t, err)
 	page2 := page2Obj.(*TestKindList)
@@ -186,11 +186,11 @@ func TestQueryByFieldsLiveRowsOrderingAndKeysetPagination(t *testing.T) {
 	ascAfterID, err := strconv.ParseInt(asc1.Items[1].ResourceVersion, 10, 64)
 	require.NoError(t, err)
 	asc2Obj, err := s.QueryByFields(ctx, FieldQueryOptions{
-		Namespace: "ns-1",
-		Equals:    map[string]string{"spec.newValue": "group-a"},
-		Desc:      false,
-		AfterID:   ascAfterID,
-		Limit:     2,
+		Namespace:     "ns-1",
+		Equals:        map[string]string{"spec.newValue": "group-a"},
+		Desc:          false,
+		AfterRevision: ascAfterID,
+		Limit:         2,
 	})
 	require.NoError(t, err)
 	asc2 := asc2Obj.(*TestKindList)
@@ -214,11 +214,11 @@ func TestQueryByFieldsLiveRowsOrderingAndKeysetPagination(t *testing.T) {
 	ordAfterID, err := strconv.ParseInt(ord1.Items[1].ResourceVersion, 10, 64)
 	require.NoError(t, err)
 	ord2Obj, err := s.QueryByFields(ctx, FieldQueryOptions{
-		Namespace: "ns-1",
-		OrderBy:   "spec.otherValue",
-		Desc:      true,
-		AfterID:   ordAfterID,
-		Limit:     2,
+		Namespace:     "ns-1",
+		OrderBy:       "spec.otherValue",
+		Desc:          true,
+		AfterRevision: ordAfterID,
+		Limit:         2,
 	})
 	require.NoError(t, err)
 	ord2 := ord2Obj.(*TestKindList)
@@ -256,4 +256,176 @@ func TestQueryByFieldsLiveRowsOrderingAndKeysetPagination(t *testing.T) {
 	joinedPlan := strings.Join(planDetails, "\n")
 	assert.Contains(t, joinedPlan, "idx_tk_ns_newval_id_live", "QueryByFields must leverage the declared partial index")
 	assert.Contains(t, joinedPlan, "idx_testkind_ns_name_id", "NOT EXISTS check must use the composite (namespace, name, id DESC) index")
+}
+
+func TestQueryByFieldsCompactedCursorAndNullOrdering(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite QueryByFields cursor/NULL test")
+	}
+
+	dsn := "sqlite://" + filepath.Join(t.TempDir(), "querybyfields-cursor-null.db")
+	f, err := NewFactory(newTestScheme(), dsn, WithDisableCompaction())
+	require.NoError(t, err)
+	t.Cleanup(f.Close)
+
+	cs, err := f.NewDBStrategy(&TestKind{})
+	require.NoError(t, err)
+	s := cs.(*Strategy)
+	ctx := context.Background()
+
+	// Create 5 objects: item-1..item-5 with rank-01..rank-05.
+	var created []*TestKind
+	for i := 1; i <= 5; i++ {
+		obj, err := s.Create(ctx, &TestKind{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("item-%d", i),
+				Namespace: "ns-1",
+				UID:       ktypes.UID(fmt.Sprintf("uid-%d", i)),
+			},
+			Spec: struct {
+				NewValue   string `json:"newValue,omitempty"`
+				OtherValue string `json:"otherValue,omitempty"`
+			}{
+				NewValue:   "grp",
+				OtherValue: fmt.Sprintf("rank-%02d", i),
+			},
+		})
+		require.NoError(t, err)
+		created = append(created, obj.(*TestKind))
+	}
+
+	// Simulate compaction/purge removing revision 3 (item-3).
+	rev3, err := strconv.ParseInt(created[2].ResourceVersion, 10, 64)
+	require.NoError(t, err)
+	_, err = f.SQLDB.Exec(`DELETE FROM "testkind" WHERE id = $1`, rev3)
+	require.NoError(t, err)
+
+	// 1. OrderBy == "" / "id" with compacted AfterRevision MUST succeed without looking up row 3.
+	byIDObj, err := s.QueryByFields(ctx, FieldQueryOptions{
+		Namespace:     "ns-1",
+		Desc:          true,
+		AfterRevision: rev3,
+		Limit:         10,
+	})
+	require.NoError(t, err)
+	byID := byIDObj.(*TestKindList)
+	require.Len(t, byID.Items, 2)
+	assert.Equal(t, "item-2", byID.Items[0].Name)
+	assert.Equal(t, "item-1", byID.Items[1].Name)
+
+	// 2. Custom OrderBy with compacted AfterRevision and nil AfterValue MUST return an error
+	// instead of silently restarting page 1!
+	_, err = s.QueryByFields(ctx, FieldQueryOptions{
+		Namespace:     "ns-1",
+		OrderBy:       "spec.otherValue",
+		Desc:          true,
+		AfterRevision: rev3,
+		Limit:         2,
+	})
+	require.Error(t, err, "missing/compacted cursor row without AfterValue must return an error instead of restarting page 1")
+
+	// 3. Custom OrderBy with compacted AfterRevision and explicit AfterValue MUST continue cleanly!
+	withValObj, err := s.QueryByFields(ctx, FieldQueryOptions{
+		Namespace:     "ns-1",
+		OrderBy:       "spec.otherValue",
+		Desc:          true,
+		AfterRevision: rev3,
+		AfterValue:    "rank-03",
+		Limit:         10,
+	})
+	require.NoError(t, err)
+	withVal := withValObj.(*TestKindList)
+	require.Len(t, withVal.Items, 2)
+	assert.Equal(t, "item-2", withVal.Items[0].Name)
+	assert.Equal(t, "item-1", withVal.Items[1].Name)
+
+	// 4. NULL values in custom OrderBy column: set item-1 and item-4 spec_otherValue to SQL NULL.
+	_, err = f.SQLDB.Exec(`UPDATE "testkind" SET spec_otherValue = NULL WHERE name IN ('item-1', 'item-4')`)
+	require.NoError(t, err)
+
+	// Paginate DESC with Limit=2 across remaining 4 live items:
+	// Expected order (DESC NULLS LAST): item-5 (rank-05), item-2 (rank-02), item-4 (NULL, id=4), item-1 (NULL, id=1).
+	var descNames []string
+	var afterRev int64
+	for {
+		pageObj, err := s.QueryByFields(ctx, FieldQueryOptions{
+			Namespace:     "ns-1",
+			OrderBy:       "spec.otherValue",
+			Desc:          true,
+			AfterRevision: afterRev,
+			Limit:         2,
+		})
+		require.NoError(t, err)
+		page := pageObj.(*TestKindList)
+		if len(page.Items) == 0 {
+			break
+		}
+		for _, it := range page.Items {
+			descNames = append(descNames, it.Name)
+		}
+		afterRev, err = strconv.ParseInt(page.Items[len(page.Items)-1].ResourceVersion, 10, 64)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"item-5", "item-2", "item-4", "item-1"}, descNames)
+
+	// Paginate ASC with Limit=2 across remaining 4 live items:
+	// Expected order (ASC NULLS FIRST): item-1 (NULL, id=1), item-4 (NULL, id=4), item-2 (rank-02), item-5 (rank-05).
+	var ascNames []string
+	afterRev = 0
+	for {
+		pageObj, err := s.QueryByFields(ctx, FieldQueryOptions{
+			Namespace:     "ns-1",
+			OrderBy:       "spec.otherValue",
+			Desc:          false,
+			AfterRevision: afterRev,
+			Limit:         2,
+		})
+		require.NoError(t, err)
+		page := pageObj.(*TestKindList)
+		if len(page.Items) == 0 {
+			break
+		}
+		for _, it := range page.Items {
+			ascNames = append(ascNames, it.Name)
+		}
+		afterRev, err = strconv.ParseInt(page.Items[len(page.Items)-1].ResourceVersion, 10, 64)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"item-1", "item-4", "item-2", "item-5"}, ascNames)
+
+	// 5. Typed integer column (previous_id, mixing integer and NULL values):
+	// Update item-2 and item-5 so their latest revisions have non-NULL integer previous_id,
+	// while item-1 and item-4 still have NULL previous_id.
+	upd2 := created[1].DeepCopyObject().(*TestKind)
+	upd2.Value = "u2"
+	_, err = s.Update(ctx, upd2)
+	require.NoError(t, err)
+	upd5 := created[4].DeepCopyObject().(*TestKind)
+	upd5.Value = "u5"
+	_, err = s.Update(ctx, upd5)
+	require.NoError(t, err)
+
+	var intDescNames []string
+	afterRev = 0
+	for {
+		pageObj, err := s.QueryByFields(ctx, FieldQueryOptions{
+			Namespace:     "ns-1",
+			OrderBy:       "previous_id",
+			Desc:          true,
+			AfterRevision: afterRev,
+			Limit:         2,
+		})
+		require.NoError(t, err)
+		page := pageObj.(*TestKindList)
+		if len(page.Items) == 0 {
+			break
+		}
+		for _, it := range page.Items {
+			intDescNames = append(intDescNames, it.Name)
+		}
+		afterRev, err = strconv.ParseInt(page.Items[len(page.Items)-1].ResourceVersion, 10, 64)
+		require.NoError(t, err)
+	}
+	// item-5 (previous_id=5), item-2 (previous_id=2), item-4 (previous_id=NULL, id=4), item-1 (previous_id=NULL, id=1)
+	assert.Equal(t, []string{"item-5", "item-2", "item-4", "item-1"}, intDescNames)
 }

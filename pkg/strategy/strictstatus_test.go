@@ -11,9 +11,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apiserver/pkg/registry/rest"
 	"k8s.io/apiserver/pkg/storage"
 )
 
@@ -248,4 +252,252 @@ func TestStrictStatusIsolationSupportsUnstructuredAndCustomCopy(t *testing.T) {
 		require.Equal(t, "keep", out.(*testWidget).Spec.Message)
 		require.Equal(t, "CustomUpdated", out.(*testWidget).Status.Phase)
 	})
+}
+
+type hookedCompleteStrategy struct {
+	*inMemoryCompleteStrategy
+	namespaceScoped      bool
+	destroyed            bool
+	prepareCreateCalled  bool
+	prepareUpdateCalled  bool
+	validateCalled       bool
+	validateUpdateCalled bool
+	validateNameCalled   bool
+	validateDeleteCalled bool
+	warnCreateCalled     bool
+	warnUpdateCalled     bool
+	convertToTableCalled bool
+	getAttrCalled        bool
+	getToListCalled      bool
+}
+
+func (h *hookedCompleteStrategy) NamespaceScoped() bool { return h.namespaceScoped }
+
+func (h *hookedCompleteStrategy) Destroy() { h.destroyed = true }
+
+func (h *hookedCompleteStrategy) PrepareForCreate(_ context.Context, obj runtime.Object) {
+	h.prepareCreateCalled = true
+	if w, ok := obj.(*testWidget); ok && w.Spec.Message == "" {
+		w.Spec.Message = "prepared-default"
+	}
+}
+
+func (h *hookedCompleteStrategy) Validate(_ context.Context, obj runtime.Object) field.ErrorList {
+	h.validateCalled = true
+	if w, ok := obj.(*testWidget); ok && w.Spec.Message == "forbidden" {
+		return field.ErrorList{field.Invalid(field.NewPath("spec", "message"), w.Spec.Message, "forbidden")}
+	}
+	return nil
+}
+
+func (h *hookedCompleteStrategy) ValidateName(_ context.Context, obj runtime.Object) field.ErrorList {
+	h.validateNameCalled = true
+	if w, ok := obj.(*testWidget); ok && w.Name == "bad-custom-name" {
+		return field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), w.Name, "custom name rejected")}
+	}
+	return nil
+}
+
+func (h *hookedCompleteStrategy) WarningsOnCreate(_ context.Context, _ runtime.Object) []string {
+	h.warnCreateCalled = true
+	return []string{"create-warning"}
+}
+
+func (h *hookedCompleteStrategy) PrepareForUpdate(_ context.Context, obj, _ runtime.Object) {
+	h.prepareUpdateCalled = true
+	if w, ok := obj.(*testWidget); ok && w.Annotations == nil {
+		w.Annotations = map[string]string{"prepared-update": "yes"}
+	}
+}
+
+func (h *hookedCompleteStrategy) ValidateUpdate(_ context.Context, obj, _ runtime.Object) field.ErrorList {
+	h.validateUpdateCalled = true
+	if w, ok := obj.(*testWidget); ok && w.Spec.Message == "immutable-violation" {
+		return field.ErrorList{field.Invalid(field.NewPath("spec", "message"), w.Spec.Message, "immutable")}
+	}
+	return nil
+}
+
+func (h *hookedCompleteStrategy) WarningsOnUpdate(_ context.Context, _, _ runtime.Object) []string {
+	h.warnUpdateCalled = true
+	return []string{"update-warning"}
+}
+
+func (h *hookedCompleteStrategy) ValidateDelete(_ context.Context, _ runtime.Object) *apierrors.StatusError {
+	h.validateDeleteCalled = true
+	return nil
+}
+
+func (h *hookedCompleteStrategy) ConvertToTable(_ context.Context, _ runtime.Object, _ runtime.Object) (*metav1.Table, error) {
+	h.convertToTableCalled = true
+	return &metav1.Table{
+		ColumnDefinitions: []metav1.TableColumnDefinition{{Name: "CustomCol", Type: "string"}},
+	}, nil
+}
+
+func (h *hookedCompleteStrategy) GetAttr(_ runtime.Object) (labels.Set, fields.Set, error) {
+	h.getAttrCalled = true
+	return labels.Set{"custom": "label"}, fields.Set{"custom": "field"}, nil
+}
+
+func (h *hookedCompleteStrategy) GetToList(_ context.Context, _, _ string) (types.ObjectList, error) {
+	h.getToListCalled = true
+	return &testWidgetList{}, nil
+}
+
+func TestWithStrictStatusIsolationPreservesOptionalInterfaces(t *testing.T) {
+	scheme := newTestWidgetScheme()
+	base := &hookedCompleteStrategy{
+		inMemoryCompleteStrategy: &inMemoryCompleteStrategy{
+			scheme: scheme,
+			rv:     1,
+			stored: &testWidget{
+				ObjectMeta: metav1.ObjectMeta{Name: "w1", ResourceVersion: "1"},
+				Spec:       testWidgetSpec{Message: "ok"},
+			},
+		},
+		namespaceScoped: false, // cluster-scoped
+	}
+
+	wrapped := WithStrictStatusIsolation(base)
+
+	// Compile-time / runtime assertions that optional interfaces remain active through wrapper.
+	_, ok := wrapped.(Creater)
+	require.True(t, ok)
+	_, ok = wrapped.(Updater)
+	require.True(t, ok)
+	_, ok = wrapped.(Deleter)
+	require.True(t, ok)
+	_, ok = wrapped.(Watcher)
+	require.True(t, ok)
+	_, ok = wrapped.(Lister)
+	require.True(t, ok)
+	_, ok = wrapped.(Getter)
+	require.True(t, ok)
+	_, ok = wrapped.(Destroyer)
+	require.True(t, ok)
+
+	scoper, ok := wrapped.(types.NamespaceScoper)
+	require.True(t, ok)
+	require.False(t, scoper.NamespaceScoped(), "wrapped cluster-scoped strategy must remain cluster-scoped")
+
+	// 1. CreateAdapter must invoke PrepareForCreator, NameValidator, Validator, WarningsOnCreator, and NamespaceScoper.
+	createAdapter := NewCreate(scheme, wrapped)
+	require.False(t, createAdapter.NamespaceScoped())
+
+	createObj := &testWidget{ObjectMeta: metav1.ObjectMeta{Name: "w2"}}
+	createAdapter.PrepareForCreate(context.Background(), createObj)
+	require.True(t, base.prepareCreateCalled, "PrepareForCreator must be forwarded through WithStrictStatusIsolation")
+	require.Equal(t, "prepared-default", createObj.Spec.Message)
+
+	errs := createAdapter.Validate(context.Background(), &testWidget{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-custom-name"},
+		Spec:       testWidgetSpec{Message: "forbidden"},
+	})
+	require.True(t, base.validateNameCalled, "NameValidator must be forwarded")
+	require.True(t, base.validateCalled, "Validator must be forwarded through WithStrictStatusIsolation")
+	require.Len(t, errs, 2)
+
+	warns := createAdapter.WarningsOnCreate(context.Background(), createObj)
+	require.True(t, base.warnCreateCalled)
+	require.Equal(t, []string{"create-warning"}, warns)
+
+	// 2. UpdateAdapter must invoke PrepareForUpdater, ValidateUpdater, WarningsOnUpdater.
+	updateAdapter := NewUpdate(scheme, wrapped)
+	updObj := &testWidget{
+		ObjectMeta: metav1.ObjectMeta{Name: "w1"},
+		Spec:       testWidgetSpec{Message: "immutable-violation"},
+	}
+	updateAdapter.PrepareForUpdate(context.Background(), updObj, base.stored)
+	require.True(t, base.prepareUpdateCalled, "PrepareForUpdater must be forwarded")
+	require.Equal(t, "yes", updObj.Annotations["prepared-update"])
+
+	updErrs := updateAdapter.ValidateUpdate(context.Background(), updObj, base.stored)
+	require.True(t, base.validateUpdateCalled, "ValidateUpdater must be forwarded through WithStrictStatusIsolation")
+	require.Len(t, updErrs, 1)
+
+	updWarns := updateAdapter.WarningsOnUpdate(context.Background(), updObj, base.stored)
+	require.True(t, base.warnUpdateCalled)
+	require.Equal(t, []string{"update-warning"}, updWarns)
+
+	// 3. TableAdapter and Status store must invoke custom TableConvertor.
+	tableAdapter := NewTable(wrapped)
+	tbl, err := tableAdapter.ConvertToTable(context.Background(), base.stored, nil)
+	require.NoError(t, err)
+	require.True(t, base.convertToTableCalled, "TableConvertor must be forwarded through WithStrictStatusIsolation")
+	require.Equal(t, "CustomCol", tbl.ColumnDefinitions[0].Name)
+
+	base.convertToTableCalled = false
+	statusStore := NewStatus(scheme, wrapped)
+	tbl2, err := statusStore.ConvertToTable(context.Background(), base.stored, nil)
+	require.NoError(t, err)
+	require.True(t, base.convertToTableCalled, "Status store must invoke wrapped TableConvertor")
+	require.Equal(t, "CustomCol", tbl2.ColumnDefinitions[0].Name)
+
+	// 4. ListAdapter / WatchAdapter must forward GetAttr and GetToLister.
+	listAdapter := NewList(wrapped)
+	pred := listAdapter.predicate(labels.Everything(), fields.Everything())
+	lbls, flds, err := pred.GetAttrs(base.stored)
+	require.NoError(t, err)
+	require.True(t, base.getAttrCalled)
+	require.Equal(t, "label", lbls["custom"])
+	require.Equal(t, "field", flds["custom"])
+
+	gtl, ok := wrapped.(GetToLister)
+	require.True(t, ok)
+	_, err = gtl.GetToList(context.Background(), "", "w1")
+	require.NoError(t, err)
+	require.True(t, base.getToListCalled)
+
+	// 5. ValidateDeleter and Destroyer forwarding.
+	vd, ok := wrapped.(ValidateDeleter)
+	require.True(t, ok)
+	require.Nil(t, vd.ValidateDelete(context.Background(), base.stored))
+	require.True(t, base.validateDeleteCalled)
+
+	wrapped.Destroy()
+	require.True(t, base.destroyed)
+}
+
+func TestWithStrictStatusIsolationMinimalBasePreservesDefaults(t *testing.T) {
+	scheme := newTestWidgetScheme()
+	minimal := &inMemoryCompleteStrategy{
+		scheme: scheme,
+		rv:     1,
+		stored: &testWidget{
+			ObjectMeta: metav1.ObjectMeta{Name: "w1", Namespace: "default", ResourceVersion: "1"},
+		},
+	}
+
+	wrapped := WithStrictStatusIsolation(minimal)
+
+	// Default DNS subdomain NameValidator must stay active when base does not implement NameValidator.
+	createAdapter := NewCreate(scheme, wrapped)
+	errs := createAdapter.Validate(context.Background(), &testWidget{
+		ObjectMeta: metav1.ObjectMeta{Name: "INVALID_NAME!", Namespace: "default"},
+	})
+	require.NotEmpty(t, errs, "default DNS subdomain name validation must stay active for minimal strategies")
+
+	// Default TableConvertor must stay active when base does not implement rest.TableConvertor.
+	tc, ok := wrapped.(rest.TableConvertor)
+	require.True(t, ok)
+	tbl, err := tc.ConvertToTable(context.Background(), minimal.stored, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tbl)
+
+	// Minimal base does NOT implement GetToLister, so wrapper must NOT claim GetToLister.
+	_, isGTL := wrapped.(GetToLister)
+	require.False(t, isGTL)
+
+	// NewStrictStatusUpdater on hooked base also preserves TableConvertor and ValidateUpdater.
+	hooked := &hookedCompleteStrategy{
+		inMemoryCompleteStrategy: minimal,
+		namespaceScoped:          true,
+	}
+	statusUpdater := NewStrictStatusUpdater(hooked)
+	statusStore := NewStatus(scheme, statusUpdater)
+	tblCustom, err := statusStore.ConvertToTable(context.Background(), minimal.stored, nil)
+	require.NoError(t, err)
+	require.True(t, hooked.convertToTableCalled)
+	require.Equal(t, "CustomCol", tblCustom.ColumnDefinitions[0].Name)
 }

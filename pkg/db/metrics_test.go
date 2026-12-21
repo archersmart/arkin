@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -136,8 +138,98 @@ func TestMetricsDBQueriesWatchFanoutFallbackAndCompaction(t *testing.T) {
 	require.Greater(t, purged, int64(0))
 
 	finalSnap := metrics.Snapshot()
-	assert.Equal(t, purged, finalSnap.CompactionRowsPurged, "CompactionRowsPurged must match purged rows")
+	assert.Equal(t, purged, finalSnap.CompactionRevisionsPurged, "CompactionRevisionsPurged must match purged revisions")
 	assert.GreaterOrEqual(t, finalSnap.CompactionBytesReclaimed, int64(1024), "CompactionBytesReclaimed must include stripped created=1 payload and purged rows")
+}
+
+func TestMetricsSlowQueryPoolWaitAndPrometheusCollector(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite metrics slow-query/pool-wait/prometheus test")
+	}
+
+	metrics := NewAtomicMetrics()
+	dsn := "sqlite://" + filepath.Join(t.TempDir(), "metrics-prom.db")
+	f, err := NewFactory(
+		newTestScheme(),
+		dsn,
+		WithDisableCompaction(),
+		WithMetrics(metrics),
+		WithSlowQueryThreshold(time.Nanosecond),
+	)
+	require.NoError(t, err)
+	t.Cleanup(f.Close)
+
+	cs, err := f.NewDBStrategy(&TestKind{})
+	require.NoError(t, err)
+	s := cs.(*Strategy)
+
+	ctx := context.Background()
+	_, err = s.Create(ctx, &TestKind{
+		ObjectMeta: metav1.ObjectMeta{Name: "slow-1", Namespace: "default", UID: "uid-slow-1"},
+		Value:      "v1",
+	})
+	require.NoError(t, err)
+	_, err = s.Get(ctx, "default", "slow-1")
+	require.NoError(t, err)
+
+	assert.GreaterOrEqual(t, metrics.SlowQueries.Load(), int64(2), "WithSlowQueryThreshold(1ns) must record slow queries")
+	assert.Greater(t, metrics.SlowQueryTotalDurationNS.Load(), int64(0))
+
+	// Exercise writer pool wait contention: hold writer tx briefly while a second goroutine writes.
+	holdTx, err := f.SQLDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = s.Create(ctx, &TestKind{
+			ObjectMeta: metav1.ObjectMeta{Name: "slow-2", Namespace: "default", UID: "uid-slow-2"},
+			Value:      "v2",
+		})
+	}()
+	time.Sleep(25 * time.Millisecond)
+	require.NoError(t, holdTx.Rollback())
+	wg.Wait()
+
+	assert.GreaterOrEqual(t, metrics.PoolWaitCount.Load(), int64(1), "pool contention must record pool wait")
+	assert.Greater(t, metrics.PoolWaitTotalDurationNS.Load(), int64(0))
+
+	// Populate remaining counters and verify Prometheus collector exposes every family cleanly.
+	metrics.IncReadCacheHit("testkind")
+	metrics.IncReadCacheMiss("testkind")
+	metrics.IncWatchFanoutEvent("testkind", 3)
+	metrics.IncWatchDBFallback("testkind")
+	metrics.AddCompactionRevisionsPurged("testkind", 7)
+	metrics.AddCompactionBytesReclaimed("testkind", 4096)
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, reg.Register(NewPrometheusCollector(metrics, "arkin")))
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	byName := make(map[string]float64, len(families))
+	for _, mf := range families {
+		require.NotEmpty(t, mf.Metric)
+		byName[mf.GetName()] = mf.Metric[0].GetCounter().GetValue()
+	}
+
+	assert.Equal(t, float64(1), byName["arkin_read_cache_hits_total"])
+	assert.Equal(t, float64(1), byName["arkin_read_cache_misses_total"])
+	assert.Equal(t, float64(3), byName["arkin_watch_fanout_events_total"])
+	assert.Equal(t, float64(1), byName["arkin_watch_db_fallbacks_total"])
+	assert.GreaterOrEqual(t, byName["arkin_db_queries_total"], float64(2))
+	assert.GreaterOrEqual(t, byName["arkin_db_slow_queries_total"], float64(2))
+	assert.Greater(t, byName["arkin_db_slow_query_duration_seconds_total"], float64(0))
+	assert.GreaterOrEqual(t, byName["arkin_db_pool_wait_count_total"], float64(1))
+	assert.Greater(t, byName["arkin_db_pool_wait_duration_seconds_total"], float64(0))
+	assert.Equal(t, float64(7), byName["arkin_compaction_revisions_purged_total"])
+	assert.Equal(t, float64(4096), byName["arkin_compaction_bytes_reclaimed_total"])
+
+	// Nil collector input must not panic during Gather.
+	regNil := prometheus.NewRegistry()
+	require.NoError(t, regNil.Register(NewPrometheusCollector(nil, "")))
+	_, err = regNil.Gather()
+	require.NoError(t, err)
 }
 
 func mustParseInt64(t *testing.T, s string) int64 {

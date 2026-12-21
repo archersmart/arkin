@@ -31,6 +31,22 @@ func nextChunkLimit(current, requested int64) int64 {
 	return next
 }
 
+func parseContinueToken(token string) (rev, after int64, err error) {
+	contRev, contAfter, ok := strings.Cut(token, ":")
+	if !ok || contRev == "" || contAfter == "" {
+		return 0, 0, fmt.Errorf("invalid continue token %q", token)
+	}
+	rev, err = strconv.ParseInt(contRev, 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid continue token %q, failed to parse revision: %w", token, err)
+	}
+	after, err = strconv.ParseInt(contAfter, 10, 64)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid continue token %q, failed to parse: %w", token, err)
+	}
+	return rev, after, nil
+}
+
 func newLister(ctx context.Context, db *db, namespace string, opts storage.ListOptions, after bool) (string, iter.Seq2[record, error], error) {
 	var (
 		rev, cont int64
@@ -45,17 +61,9 @@ func newLister(ctx context.Context, db *db, namespace string, opts storage.ListO
 	}
 
 	if opts.Predicate.Continue != "" {
-		contRev, contAfter, ok := strings.Cut(opts.Predicate.Continue, ":")
-		if !ok || contRev == "" || contAfter == "" {
-			return "", nil, fmt.Errorf("invalid continue token %q", opts.Predicate.Continue)
-		}
-		rev, err = strconv.ParseInt(contRev, 10, 64)
+		rev, cont, err = parseContinueToken(opts.Predicate.Continue)
 		if err != nil {
-			return "", nil, fmt.Errorf("invalid continue token %q, failed to parse revision: %w", opts.Predicate.Continue, err)
-		}
-		cont, err = strconv.ParseInt(contAfter, 10, 64)
-		if err != nil {
-			return "", nil, fmt.Errorf("invalid continue token %q, failed to parse: %w", opts.Predicate.Continue, err)
+			return "", nil, err
 		}
 	}
 

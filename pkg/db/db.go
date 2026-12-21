@@ -67,13 +67,16 @@ type db struct {
 	gvk       schema.GroupVersionKind
 	// notify announces every write on the shared LISTEN/NOTIFY channel. Off unless
 	// New was given a Listener, since otherwise nothing is listening.
-	notify            bool
-	originID          string
-	clusterScoped     bool
-	compactionReady   bool
-	metrics           MetricsRecorder
-	extraFieldNames   map[string]int
-	extraFieldColumns map[string]string
+	notify             bool
+	originID           string
+	clusterScoped      bool
+	compactionReady    bool
+	metrics            MetricsRecorder
+	slowQueryThreshold time.Duration
+	writerWait         *poolWaitTracker
+	readerWait         *poolWaitTracker
+	extraFieldNames    map[string]int
+	extraFieldColumns  map[string]string
 
 	stmts     *stmtCache
 	readStmts *stmtCache
@@ -468,14 +471,64 @@ func (d *db) migrateSQLite(ctx context.Context, extraColumnNames, indexFields []
 	return nil
 }
 
+const postgresColumnDataTypeSQL = `SELECT data_type FROM information_schema.columns WHERE table_schema = COALESCE(NULLIF(current_schema(), ''), 'public') AND table_name = $1 AND column_name = $2`
+
+func postgresAlterColumnBigIntSQL(tableName, columnName string) string {
+	return fmt.Sprintf(`ALTER TABLE "%s" ALTER COLUMN "%s" TYPE BIGINT`, tableName, columnName)
+}
+
+func ensurePostgresColumnBigIntOnDB(ctx context.Context, sqlDB *sql.DB, tableName, columnName string) error {
+	var dataType string
+	err := sqlDB.QueryRowContext(ctx, postgresColumnDataTypeSQL, tableName, columnName).Scan(&dataType)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(dataType), "integer") {
+		if _, err := sqlDB.ExecContext(ctx, postgresAlterColumnBigIntSQL(tableName, columnName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *db) ensurePostgresColumnBigInt(ctx context.Context, tableName, columnName string) error {
+	var dataType string
+	err := d.queryRowContext(ctx, postgresColumnDataTypeSQL, tableName, columnName).Scan(&dataType)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(dataType), "integer") {
+		if _, err := d.execContext(ctx, postgresAlterColumnBigIntSQL(tableName, columnName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d *db) migratePostgres(ctx context.Context, extraColumnNames, indexFields []string) error {
 	if !d.compactionReady {
 		if _, err := d.execContext(ctx, d.stmt.CreateCompactionSQL()); err != nil {
 			return err
 		}
+		if err := d.ensurePostgresColumnBigInt(ctx, "compaction", "id"); err != nil {
+			return err
+		}
 	}
 
 	if _, err := d.execContext(ctx, d.stmt.CreateSQL()); err != nil {
+		return err
+	}
+
+	if err := d.ensurePostgresColumnBigInt(ctx, d.stmt.TableName(), "id"); err != nil {
+		return err
+	}
+	if err := d.ensurePostgresColumnBigInt(ctx, d.stmt.TableName(), "previous_id"); err != nil {
 		return err
 	}
 
@@ -610,19 +663,51 @@ func (d *db) beginTxOn(ctx context.Context, targetDB *sql.DB, cache *stmtCache, 
 	return context.WithValue(ctx, txKey{}, txContext{tx: tx, cache: cache}), tx, nil
 }
 
-func (d *db) incDBQuery(op string) {
-	if d.metrics != nil {
-		d.metrics.IncDBQuery(d.stmt.TableName(), op)
+func (d *db) startQueryTimer() time.Time {
+	if d.metrics == nil {
+		return time.Time{}
+	}
+	return time.Now()
+}
+
+func (d *db) samplePoolWait(isRead bool) {
+	if d.metrics == nil {
+		return
+	}
+	if isRead && d.readSQLDB != nil && d.readSQLDB != d.sqlDB {
+		d.readerWait.sample(d.readSQLDB, "reader", d.metrics)
+		return
+	}
+	d.writerWait.sample(d.sqlDB, "writer", d.metrics)
+}
+
+func (d *db) finishDBQuery(op string, start time.Time, isRead bool) {
+	if d.metrics == nil {
+		return
+	}
+	d.metrics.IncDBQuery(d.stmt.TableName(), op)
+	d.samplePoolWait(isRead)
+	if !start.IsZero() {
+		elapsed := time.Since(start)
+		threshold := d.slowQueryThreshold
+		if threshold <= 0 {
+			threshold = defaultSlowQueryThreshold
+		}
+		if elapsed >= threshold {
+			d.metrics.RecordSlowQuery(d.stmt.TableName(), op, elapsed)
+		}
 	}
 }
 
 func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
-	d.incDBQuery("get")
+	start := d.startQueryTimer()
 	row, err := d.queryRowPreparedRead(ctx, d.stmt.GetSQL(), namespace, name)
 	if err != nil {
+		d.finishDBQuery("get", start, true)
 		return nil, err
 	}
 	rec, err := d.scanSingleRow(row)
+	d.finishDBQuery("get", start, true)
 	if err == nil {
 		if rec.deleted != 0 {
 			return nil, errors.NewNotFound(d.gvk, name)
@@ -636,12 +721,14 @@ func (d *db) get(ctx context.Context, namespace, name string) (*record, error) {
 	// Preserve cross-namespace lookup when callers pass empty namespace on a
 	// namespaced (or unscoped test) table.
 	if namespace == "" && !d.clusterScoped {
-		d.incDBQuery("get_by_name")
+		byNameStart := d.startQueryTimer()
 		row, err = d.queryRowPreparedRead(ctx, d.stmt.GetByNameSQL(), name)
 		if err != nil {
+			d.finishDBQuery("get_by_name", byNameStart, true)
 			return nil, err
 		}
 		rec, err = d.scanSingleRow(row)
+		d.finishDBQuery("get_by_name", byNameStart, true)
 		if err == nil {
 			if rec.deleted != 0 {
 				return nil, errors.NewNotFound(d.gvk, name)
@@ -774,12 +861,14 @@ func (d *db) list(ctx context.Context, namespace, name *string, rev int64, after
 }
 
 func (d *db) getTableMeta(ctx context.Context) (meta tableMeta, _ error) {
-	d.incDBQuery("tablemeta")
+	start := d.startQueryTimer()
 	row, err := d.queryRowPreparedRead(ctx, d.stmt.TableMetaSQL())
 	if err != nil {
+		d.finishDBQuery("tablemeta", start, true)
 		return meta, err
 	}
 	err = row.Scan(&meta.ListID, &meta.CompactionID)
+	d.finishDBQuery("tablemeta", start, true)
 	return meta, err
 }
 
@@ -820,12 +909,16 @@ func (d *db) buildListQuery(namespace, name *string, rev int64, after bool, cont
 }
 
 func (d *db) doList(ctx context.Context, query string, args []any) (meta tableMeta, _ []record, _ error) {
-	d.incDBQuery("list")
+	start := d.startQueryTimer()
 	rows, err := d.queryPreparedRead(ctx, query, args...)
 	if err != nil {
+		d.finishDBQuery("list", start, true)
 		return meta, nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		_ = rows.Close()
+		d.finishDBQuery("list", start, true)
+	}()
 
 	var records []record
 	for rows.Next() {
@@ -966,12 +1059,13 @@ func (d *db) doInsert(ctx context.Context, rec record) (id int64, err error) {
 	}
 
 	// Pass string(rec.value) so SQLite stores TEXT storage class rather than BLOB.
-	d.incDBQuery("insert")
+	start := d.startQueryTimer()
 	args := append([]any{rec.name, rec.namespace, rec.previousID, rec.uid, createdAny, rec.deleted, string(rec.value)}, rec.vals...)
 	row, err := d.queryRowPrepared(ctx, d.stmt.InsertSQL(), args...)
 	if err == nil {
 		err = row.Scan(&id)
 	}
+	d.finishDBQuery("insert", start, false)
 	if pgErr, ok := err.(sqlError); ok && pgErr.SQLState() == "23505" {
 		return 0, errors.NewAlreadyExists(d.gvk, rec.name)
 	} else if sqliteErr, ok := err.(sqlCode); ok && sqliteErr.Code() == 2067 {
@@ -1133,7 +1227,7 @@ func (d *db) compactWithOptions(ctx context.Context, batchYield time.Duration, u
 
 	if d.metrics != nil {
 		if resultCount > 0 {
-			d.metrics.AddCompactionRowsPurged(d.stmt.TableName(), resultCount)
+			d.metrics.AddCompactionRevisionsPurged(d.stmt.TableName(), resultCount)
 		}
 		if reclaimedBytes > 0 {
 			d.metrics.AddCompactionBytesReclaimed(d.stmt.TableName(), reclaimedBytes)

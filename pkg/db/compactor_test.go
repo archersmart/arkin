@@ -132,9 +132,26 @@ func TestCompactorSkipsIdleTablesAndCompactsDirtyTables(t *testing.T) {
 
 	scheme := newMultiKindTestScheme()
 	tkFields := (&TestKind{}).FieldNames()
-	tsIdle, err := newTableState(context.Background(), sqlDB, sqlDB, testGVK, &TestKind{}, "idle_table", tkFields, nil, false, false, nil, "", defaultWatchRingSize, false)
+	tsIdle, err := newTableState(context.Background(), tableStateConfig{
+		sqlDB:       sqlDB,
+		readSQLDB:   sqlDB,
+		gvk:         testGVK,
+		objTemplate: &TestKind{},
+		tableName:   "idle_table",
+		fieldNames:  tkFields,
+		ringSize:    defaultWatchRingSize,
+	})
 	require.NoError(t, err)
-	tsDirty, err := newTableState(context.Background(), sqlDB, sqlDB, testGVK, &TestKind{}, "dirty_table", tkFields, nil, false, false, nil, "", defaultWatchRingSize, true)
+	tsDirty, err := newTableState(context.Background(), tableStateConfig{
+		sqlDB:           sqlDB,
+		readSQLDB:       sqlDB,
+		gvk:             testGVK,
+		objTemplate:     &TestKind{},
+		tableName:       "dirty_table",
+		fieldNames:      tkFields,
+		ringSize:        defaultWatchRingSize,
+		compactionReady: true,
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		tsIdle.db.closeStmts()

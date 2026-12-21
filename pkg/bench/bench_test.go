@@ -668,7 +668,7 @@ func TestGate4_CompactionValueStrippingReducesHistoricalBytes(t *testing.T) {
 		if err := f2.SQLDB.QueryRow(`SELECT COUNT(*) FROM "namespacedkind03"`).Scan(&rows); err != nil {
 			return false
 		}
-		return createdBytes == 0 && rows == int64(2*numObjects) && metrics.CompactionRowsPurged.Load() >= int64(numObjects)
+		return createdBytes == 0 && rows == int64(2*numObjects) && metrics.CompactionRevisionsPurged.Load() >= int64(numObjects)
 	}, 5*time.Second, 25*time.Millisecond, "unified compactor must purge intermediate rows and strip historical created=1 row values")
 
 	var afterTotalBytes, afterCreatedBytes, remainingRows int64
@@ -682,12 +682,12 @@ func TestGate4_CompactionValueStrippingReducesHistoricalBytes(t *testing.T) {
 	t.Logf("Gate 4 compaction value-stripping (n=%d): total value bytes %d -> %d (%.1f%% reduction), created=1 value bytes %d -> %d (%.1f%% reduction), rows=%d, metrics purged=%d reclaimed=%dB",
 		numObjects, beforeTotalBytes, afterTotalBytes, totalReductionPct,
 		beforeCreatedBytes, afterCreatedBytes, createdReductionPct,
-		remainingRows, metrics.CompactionRowsPurged.Load(), metrics.CompactionBytesReclaimed.Load())
+		remainingRows, metrics.CompactionRevisionsPurged.Load(), metrics.CompactionBytesReclaimed.Load())
 
 	require.Equal(t, int64(0), afterCreatedBytes, "historical created=1 value bytes must be stripped to 0")
 	require.GreaterOrEqual(t, createdReductionPct, 45.0, "historical created=1 value byte reduction must be >= 45%%")
 	require.GreaterOrEqual(t, totalReductionPct, 45.0, "total stored value byte reduction vs 2-row baseline must be >= 45%%")
-	require.GreaterOrEqual(t, metrics.CompactionRowsPurged.Load(), int64(numObjects))
+	require.GreaterOrEqual(t, metrics.CompactionRevisionsPurged.Load(), int64(numObjects))
 	require.Greater(t, metrics.CompactionBytesReclaimed.Load(), int64(numObjects*payloadSize))
 
 	// Every live object remains intact and readable at v3.
