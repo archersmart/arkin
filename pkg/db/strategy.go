@@ -9,7 +9,6 @@ import (
 	"iter"
 	"math/rand/v2"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -64,11 +63,12 @@ type record struct {
 	uid              string
 	vals             []any
 	created, deleted int16
-	value            string
+	value            []byte
+	onChanged        func() ([]byte, error)
 }
 
 func (r *record) Unmarshal(obj types.Object) error {
-	if err := json.Unmarshal([]byte(r.value), obj); err != nil {
+	if err := json.Unmarshal(r.value, obj); err != nil {
 		return err
 	}
 	obj.SetResourceVersion(strconv.FormatInt(r.id, 10))
@@ -84,6 +84,10 @@ func (r *record) Unmarshal(obj types.Object) error {
 // A non-nil listener makes writes to this table announce themselves to other
 // processes and makes this process act on theirs. sqlite passes nil.
 func New(ctx context.Context, sqlDB *sql.DB, gvk schema.GroupVersionKind, scheme *runtime.Scheme, tableName string, postgres bool, listener *Listener) (*Strategy, error) {
+	return newDBStrategy(ctx, sqlDB, gvk, scheme, tableName, postgres, listener, false)
+}
+
+func newDBStrategy(ctx context.Context, sqlDB *sql.DB, gvk schema.GroupVersionKind, scheme *runtime.Scheme, tableName string, postgres bool, listener *Listener, compactionReady bool) (*Strategy, error) {
 	objTemplate, err := scheme.New(gvk)
 	if err != nil {
 		return nil, err
@@ -103,11 +107,18 @@ func New(ctx context.Context, sqlDB *sql.DB, gvk schema.GroupVersionKind, scheme
 		indexFields = o.IndexFields()
 	}
 
+	var clusterScoped bool
+	if o, ok := objTemplate.(types.NamespaceScoper); ok {
+		clusterScoped = !o.NamespaceScoped()
+	}
+
 	newDB := db{
-		sqlDB:  sqlDB,
-		stmt:   statements.New(tableName, fieldNames, postgres),
-		gvk:    gvk,
-		notify: listener != nil,
+		sqlDB:           sqlDB,
+		stmt:            statements.New(tableName, fieldNames, postgres),
+		gvk:             gvk,
+		notify:          listener != nil,
+		clusterScoped:   clusterScoped,
+		compactionReady: compactionReady,
 	}
 
 	if err = newDB.migrate(ctx, fieldNames, indexFields); err != nil {
@@ -173,8 +184,8 @@ func (s *Strategy) Create(ctx context.Context, object types.Object) (types.Objec
 	// All stored objects have a resource version of 0
 	object.SetResourceVersion("0")
 
-	var buf strings.Builder
-	if err := json.NewEncoder(&buf).Encode(object); err != nil {
+	val, err := json.Marshal(object)
+	if err != nil {
 		return nil, err
 	}
 
@@ -192,7 +203,7 @@ func (s *Strategy) Create(ctx context.Context, object types.Object) (types.Objec
 		uid:       string(object.GetUID()),
 		created:   1,
 		vals:      vals,
-		value:     buf.String(),
+		value:     val,
 	})
 	if err != nil {
 		return nil, err
@@ -220,10 +231,9 @@ func (s *Strategy) Get(ctx context.Context, namespace, name string) (types.Objec
 		return nil, err
 	}
 	result := s.New()
-	if err := json.Unmarshal([]byte(rec.value), result); err != nil {
+	if err := rec.Unmarshal(result); err != nil {
 		return nil, err
 	}
-	result.SetResourceVersion(strconv.FormatInt(rec.id, 10))
 	return result, nil
 }
 
@@ -237,7 +247,6 @@ func (s *Strategy) Update(ctx context.Context, obj types.Object) (types.Object, 
 
 func (s *Strategy) doUpdate(ctx context.Context, obj types.Object, updateGeneration bool) (types.Object, error) {
 	var (
-		buf             strings.Builder
 		fieldNames      []string
 		vals            []any
 		resourceVersion int64
@@ -252,13 +261,12 @@ func (s *Strategy) doUpdate(ctx context.Context, obj types.Object, updateGenerat
 	}
 
 	obj = obj.DeepCopyObject().(types.Object)
-	if updateGeneration {
-		obj.SetGeneration(obj.GetGeneration() + 1)
-	}
 	// All stored objects have a resource version of 0
 	obj.SetResourceVersion("0")
 
-	if err = json.NewEncoder(&buf).Encode(obj); err != nil {
+	// Marshal BEFORE bumping Generation so doInsert can detect a true no-op Update.
+	val, err := json.Marshal(obj)
+	if err != nil {
 		return nil, err
 	}
 
@@ -275,7 +283,14 @@ func (s *Strategy) doUpdate(ctx context.Context, obj types.Object, updateGenerat
 		previousID: &resourceVersion,
 		uid:        string(obj.GetUID()),
 		vals:       vals,
-		value:      buf.String(),
+		value:      val,
+	}
+
+	if updateGeneration {
+		rec.onChanged = func() ([]byte, error) {
+			obj.SetGeneration(obj.GetGeneration() + 1)
+			return json.Marshal(obj)
+		}
 	}
 
 	var id int64

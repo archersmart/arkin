@@ -8,12 +8,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/archersmart/arkin/pkg/db/glogrus"
+	"github.com/archersmart/arkin/pkg/db/statements"
 	"github.com/archersmart/arkin/pkg/strategy"
 	"github.com/archersmart/arkin/pkg/types"
+	"github.com/glebarez/sqlite"
 	"github.com/sirupsen/logrus"
 	pgdriver "gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -80,6 +82,9 @@ type Factory struct {
 	migrationTimeout time.Duration
 	postgres         bool
 	listener         *Listener
+
+	compactionMu    sync.Mutex
+	compactionReady bool
 }
 
 func NewFactory(schema *runtime.Scheme, dsn string) (*Factory, error) {
@@ -186,6 +191,19 @@ type TableNamer interface {
 	TableName() string
 }
 
+func (f *Factory) ensureCompactionTable(ctx context.Context) error {
+	f.compactionMu.Lock()
+	defer f.compactionMu.Unlock()
+	if f.compactionReady {
+		return nil
+	}
+	if _, err := f.SQLDB.ExecContext(ctx, statements.CreateCompactionTableSQL(f.postgres)); err != nil {
+		return err
+	}
+	f.compactionReady = true
+	return nil
+}
+
 func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, error) {
 	gvk, err := apiutil.GVKForObject(obj, f.schema)
 	if err != nil {
@@ -204,5 +222,8 @@ func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, er
 		ctx, cancel = context.WithTimeout(ctx, f.migrationTimeout)
 		defer cancel()
 	}
-	return New(ctx, f.SQLDB, gvk, f.schema, tableName, f.postgres, f.listener)
+	if err := f.ensureCompactionTable(ctx); err != nil {
+		return nil, err
+	}
+	return newDBStrategy(ctx, f.SQLDB, gvk, f.schema, tableName, f.postgres, f.listener, true)
 }

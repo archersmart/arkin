@@ -494,7 +494,7 @@ func TestRefreshWakesParkedWatches(t *testing.T) {
 	require.NoError(t, err)
 	quiet := s.db
 	quiet.notify = false
-	_, err = quiet.insert(t.Context(), record{name: obj.Name, namespace: obj.Namespace, uid: string(obj.UID), created: 1, value: string(value)})
+	_, err = quiet.insert(t.Context(), record{name: obj.Name, namespace: obj.Namespace, uid: string(obj.UID), created: 1, value: value})
 	require.NoError(t, err)
 
 	select {

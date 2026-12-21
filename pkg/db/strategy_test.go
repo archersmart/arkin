@@ -42,6 +42,7 @@ func (t *TestKind) DeepCopyObject() runtime.Object {
 	return &TestKind{
 		TypeMeta:   t.TypeMeta,
 		ObjectMeta: *t.ObjectMeta.DeepCopy(),
+		Spec:       t.Spec,
 		Value:      t.Value,
 	}
 }
@@ -99,6 +100,8 @@ func newStrategyWithListener(t *testing.T, tableName string, listener *Listener)
 
 	db := newDatabase(t)
 	_, err := db.sqlDB.Exec("DROP TABLE IF EXISTS " + tableName)
+	require.NoError(t, err)
+	_, err = db.sqlDB.Exec("DELETE FROM compaction WHERE name = $1", tableName)
 	require.NoError(t, err)
 	s, err := New(ctx, db.sqlDB, testGVK, schema, tableName, testIsPostgres(), listener)
 	require.NoError(t, err)
@@ -200,6 +203,64 @@ func TestStrategyListFieldSelector(t *testing.T) {
 	list = result.(*TestKindList)
 
 	require.Len(t, list.Items, 0)
+}
+
+func TestStrategyListFieldSelectorOperators(t *testing.T) {
+	s := newStrategy(t)
+
+	sel, err := fields.ParseSelector("spec.newValue!=newvalue2")
+	require.NoError(t, err)
+	result, err := s.List(context.Background(), "", storage.ListOptions{
+		Predicate: storage.SelectionPredicate{
+			Field:    sel,
+			GetAttrs: types.DefaultGetAttr(new(TestKind)),
+		},
+	})
+	require.NoError(t, err)
+	list := result.(*TestKindList)
+	require.Len(t, list.Items, 2)
+	assert.Equal(t, "testname1", list.Items[0].Name)
+	assert.Equal(t, "testname3", list.Items[1].Name)
+
+	sel, err = fields.ParseSelector("spec.newValue==newvalue2")
+	require.NoError(t, err)
+	result, err = s.List(context.Background(), "", storage.ListOptions{
+		Predicate: storage.SelectionPredicate{
+			Field:    sel,
+			GetAttrs: types.DefaultGetAttr(new(TestKind)),
+		},
+	})
+	require.NoError(t, err)
+	list = result.(*TestKindList)
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "testname2", list.Items[0].Name)
+
+	sel, err = fields.ParseSelector("metadata.name!=testname2")
+	require.NoError(t, err)
+	result, err = s.List(context.Background(), "", storage.ListOptions{
+		Predicate: storage.SelectionPredicate{
+			Field:    sel,
+			GetAttrs: types.DefaultGetAttr(new(TestKind)),
+		},
+	})
+	require.NoError(t, err)
+	list = result.(*TestKindList)
+	require.Len(t, list.Items, 2)
+	assert.Equal(t, "testname1", list.Items[0].Name)
+	assert.Equal(t, "testname3", list.Items[1].Name)
+
+	sel, err = fields.ParseSelector("metadata.name==testname2")
+	require.NoError(t, err)
+	result, err = s.List(context.Background(), "", storage.ListOptions{
+		Predicate: storage.SelectionPredicate{
+			Field:    sel,
+			GetAttrs: types.DefaultGetAttr(new(TestKind)),
+		},
+	})
+	require.NoError(t, err)
+	list = result.(*TestKindList)
+	require.Len(t, list.Items, 1)
+	assert.Equal(t, "testname2", list.Items[0].Name)
 }
 
 func TestStrategyListRV(t *testing.T) {
@@ -410,4 +471,43 @@ func TestContinue(t *testing.T) {
 	assert.Equal(t, "testname3", list.Items[1].Name)
 	assert.Equal(t, "", list.Continue)
 
+}
+
+func TestStrategyUpdateNoOpDedup(t *testing.T) {
+	s := newStrategy(t)
+
+	obj, err := s.Get(ctx, "testnamespace1", "testname1")
+	require.NoError(t, err)
+	assert.Equal(t, "1", obj.GetResourceVersion())
+	assert.Equal(t, int64(1), obj.GetGeneration())
+
+	// No-op Update must NOT write a new revision or bump Generation.
+	unchanged, err := s.Update(ctx, obj)
+	require.NoError(t, err)
+	assert.Equal(t, "1", unchanged.GetResourceVersion())
+	assert.Equal(t, int64(1), unchanged.GetGeneration())
+
+	var count int64
+	require.NoError(t, s.db.sqlDB.QueryRow("SELECT count(*) FROM strategytest").Scan(&count))
+	assert.Equal(t, int64(3), count, "no-op Update must not insert a new row")
+
+	// Real Update must bump Generation and write a new revision.
+	modified := unchanged.DeepCopyObject().(*TestKind)
+	modified.Value = "updated-value"
+	updated, err := s.Update(ctx, modified)
+	require.NoError(t, err)
+	assert.Equal(t, "4", updated.GetResourceVersion())
+	assert.Equal(t, int64(2), updated.GetGeneration())
+
+	// Second no-op Update after real Update must again dedup cleanly.
+	unchanged2, err := s.Update(ctx, updated)
+	require.NoError(t, err)
+	assert.Equal(t, "4", unchanged2.GetResourceVersion())
+	assert.Equal(t, int64(2), unchanged2.GetGeneration())
+
+	if !testIsPostgres() {
+		var valType string
+		require.NoError(t, s.db.sqlDB.QueryRow("SELECT typeof(value) FROM strategytest WHERE id = 4").Scan(&valType))
+		assert.Equal(t, "text", valType, "stored value column must preserve SQLite TEXT storage class")
+	}
 }

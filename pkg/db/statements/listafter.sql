@@ -1,4 +1,7 @@
-SELECT (SELECT max(id) FROM placeholder)           AS max_id,
+SELECT GREATEST(COALESCE((SELECT max(id) FROM placeholder), 0),
+                COALESCE((SELECT c.id
+                          FROM compaction AS c
+                          WHERE c.name = 'placeholder'), 0)) AS max_id,
        coalesce((SELECT c.id
                  FROM compaction AS c
                  WHERE c.name = 'placeholder'), 0) as compaction_id,

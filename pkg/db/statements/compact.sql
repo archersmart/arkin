@@ -4,7 +4,7 @@ DELETE FROM placeholder WHERE id in (
                  deleted,
                  created,
                  previous_id,
-                 row_number() OVER (PARTITION BY name, namespace ORDER BY ID DESC) AS rn
+                 row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
           FROM placeholder
           WHERE id <= coalesce(
                   (SELECT id
