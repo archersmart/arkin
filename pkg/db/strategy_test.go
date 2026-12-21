@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	goruntime "runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -489,7 +491,7 @@ func TestStrategyUpdateNoOpDedup(t *testing.T) {
 	assert.Equal(t, int64(1), unchanged.GetGeneration())
 
 	var count int64
-	require.NoError(t, s.db.sqlDB.QueryRow("SELECT count(*) FROM strategytest").Scan(&count))
+	require.NoError(t, s.engine.db.sqlDB.QueryRow("SELECT count(*) FROM strategytest").Scan(&count))
 	assert.Equal(t, int64(3), count, "no-op Update must not insert a new row")
 
 	// Real Update must bump Generation and write a new revision.
@@ -508,7 +510,7 @@ func TestStrategyUpdateNoOpDedup(t *testing.T) {
 
 	if !testIsPostgres() {
 		var valType string
-		require.NoError(t, s.db.sqlDB.QueryRow("SELECT typeof(value) FROM strategytest WHERE id = 4").Scan(&valType))
+		require.NoError(t, s.engine.db.sqlDB.QueryRow("SELECT typeof(value) FROM strategytest WHERE id = 4").Scan(&valType))
 		assert.Equal(t, "text", valType, "stored value column must preserve SQLite TEXT storage class")
 	}
 }
@@ -542,4 +544,67 @@ func TestWatchAllowWatchBookmarksEmitsTypedBookmarkEvents(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("timed out waiting for bookmark event when AllowWatchBookmarks=true")
 	}
+}
+
+func countCompactionGoroutines() int {
+	buf := make([]byte, 1<<20)
+	n := goruntime.Stack(buf, true)
+	return strings.Count(string(buf[:n]), "newDBStrategy.func1")
+}
+
+func TestNewStrategyCancelsCompactionOnContextDone(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite-specific standalone New() context cancellation test")
+	}
+
+	sqlDB, _ := newSQLDB(t)
+	scheme := newMultiKindTestScheme()
+
+	before := countCompactionGoroutines()
+
+	stratCtx, cancel := context.WithCancel(context.Background())
+	s, err := New(stratCtx, sqlDB, testGVK, scheme, "ctx_cancel_test", false, nil)
+	require.NoError(t, err)
+	t.Cleanup(s.Destroy)
+
+	require.Eventually(t, func() bool {
+		return countCompactionGoroutines() > before
+	}, time.Second, 10*time.Millisecond, "expected New() compaction goroutine to be running")
+
+	// Cancelling the context passed to New() must terminate the background
+	// compaction goroutine even before Destroy() is called.
+	cancel()
+
+	require.Eventually(t, func() bool {
+		return countCompactionGoroutines() <= before
+	}, time.Second, 10*time.Millisecond, "cancelling New() ctx must stop its compaction goroutine")
+}
+
+func TestWatchAlreadyCancelledContextExitsCleanly(t *testing.T) {
+	s := newStrategy(t)
+	rec := NewAtomicMetrics()
+	s.engine.metrics = rec
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ch := make(chan watch.Event, watchChanBufferSize)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.engine.streamWatch(cancelledCtx, "", storage.ListOptions{}, 0, func(func(record, error) bool) {}, ch)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("streamWatch did not exit promptly on already-cancelled context")
+	}
+
+	var events []watch.Event
+	for ev := range ch {
+		events = append(events, ev)
+	}
+	assert.Empty(t, events, "already-cancelled watch must not emit spurious events or errors")
+	assert.Equal(t, int64(0), rec.Snapshot().WatchDBFallbacks, "already-cancelled watch must not trigger DB fallback")
 }

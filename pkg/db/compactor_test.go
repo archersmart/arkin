@@ -59,9 +59,9 @@ func TestCompactionStripsHistoricalCreatedValue(t *testing.T) {
 	require.NoError(t, err)
 
 	// Tick 1 advances compaction watermark to 4; Tick 2 deletes id=3 and strips value on id=1.
-	_, err = s.db.compact(context.Background())
+	_, err = s.engine.db.compact(context.Background())
 	require.NoError(t, err)
-	deleted, err := s.db.compact(context.Background())
+	deleted, err := s.engine.db.compact(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), deleted, "intermediate revision id=3 should be deleted")
 
@@ -132,21 +132,23 @@ func TestCompactorSkipsIdleTablesAndCompactsDirtyTables(t *testing.T) {
 
 	scheme := newMultiKindTestScheme()
 	tkFields := (&TestKind{}).FieldNames()
-	tsIdle, err := newTableState(context.Background(), tableStateConfig{
-		sqlDB:       sqlDB,
-		readSQLDB:   sqlDB,
-		gvk:         testGVK,
-		objTemplate: &TestKind{},
-		tableName:   "idle_table",
-		fieldNames:  tkFields,
-		ringSize:    defaultWatchRingSize,
-	})
-	require.NoError(t, err)
-	tsDirty, err := newTableState(context.Background(), tableStateConfig{
+	teIdle, err := newTableEngine(context.Background(), tableEngineConfig{
 		sqlDB:           sqlDB,
 		readSQLDB:       sqlDB,
 		gvk:             testGVK,
 		objTemplate:     &TestKind{},
+		objListTemplate: &TestKindList{},
+		tableName:       "idle_table",
+		fieldNames:      tkFields,
+		ringSize:        defaultWatchRingSize,
+	})
+	require.NoError(t, err)
+	teDirty, err := newTableEngine(context.Background(), tableEngineConfig{
+		sqlDB:           sqlDB,
+		readSQLDB:       sqlDB,
+		gvk:             testGVK,
+		objTemplate:     &TestKind{},
+		objListTemplate: &TestKindList{},
 		tableName:       "dirty_table",
 		fieldNames:      tkFields,
 		ringSize:        defaultWatchRingSize,
@@ -154,14 +156,13 @@ func TestCompactorSkipsIdleTablesAndCompactsDirtyTables(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
-		tsIdle.db.closeStmts()
-		tsDirty.db.closeStmts()
+		teIdle.Close()
+		teDirty.Close()
 	})
 
-	c := newCompactor(sqlDB, false, time.Minute)
-	c.batchYield = 0
-	c.Register(tsIdle)
-	c.Register(tsDirty)
+	c := newCompactor(sqliteDialectInstance, time.Minute)
+	c.Register(teIdle)
+	c.Register(teDirty)
 
 	// 1. Both tables are initially idle -> RunOnce executes ZERO SQL statements and ZERO write transactions!
 	resetCounts()
@@ -170,7 +171,7 @@ func TestCompactorSkipsIdleTablesAndCompactsDirtyTables(t *testing.T) {
 	assert.Equal(t, int64(0), txBegins.Load(), "idle tables must execute 0 compaction write transactions")
 
 	// 2. Write (Create + Update) ONLY to dirty_table via Strategy handle.
-	dirtyStrat := newStrategyHandle(tsDirty, &TestKind{}, &TestKindList{}, scheme, true, nil)
+	dirtyStrat := newStrategyHandle(teDirty, scheme, nil)
 	created, err := dirtyStrat.Create(context.Background(), &TestKind{
 		ObjectMeta: metav1.ObjectMeta{Name: "d1", Namespace: "default", UID: "uid-d1"},
 		Value:      "initial-big-value",
@@ -289,4 +290,52 @@ func TestGuardedTracingZeroAllocsWhenOff(t *testing.T) {
 	// Also ensure watch.Event guard helper compiles and stays zero-overhead.
 	ch := make(chan watch.Event, 1)
 	assert.True(t, sendWatchEvent(bg, ch, watch.Event{Type: watch.Bookmark}))
+}
+
+type fakeMaintainedTable struct {
+	name          string
+	needsCompact  bool
+	hasRetention  bool
+	retentionDue  bool
+	compactCalls  int
+	retentionRuns int
+}
+
+func (f *fakeMaintainedTable) TableName() string     { return f.name }
+func (f *fakeMaintainedTable) NeedsCompaction() bool { return f.needsCompact }
+func (f *fakeMaintainedTable) CompactStep(context.Context) bool {
+	f.compactCalls++
+	f.needsCompact = false
+	return true
+}
+func (f *fakeMaintainedTable) HasRetention() bool { return f.hasRetention }
+func (f *fakeMaintainedTable) RetentionNextDue(now time.Time) (time.Time, bool) {
+	if !f.hasRetention {
+		return time.Time{}, false
+	}
+	return now.Add(time.Minute), true
+}
+func (f *fakeMaintainedTable) RetentionIsDue(time.Time) bool { return f.retentionDue }
+func (f *fakeMaintainedTable) RunRetention(context.Context, time.Time) bool {
+	f.retentionRuns++
+	f.retentionDue = false
+	return true
+}
+
+func TestCompactorMaintainedTableSeam(t *testing.T) {
+	idle := &fakeMaintainedTable{name: "idle"}
+	dirty := &fakeMaintainedTable{name: "dirty", needsCompact: true}
+	retDue := &fakeMaintainedTable{name: "ret", hasRetention: true, retentionDue: true}
+
+	c := newCompactor(sqliteDialectInstance, time.Minute)
+	c.Register(idle)
+	c.Register(dirty)
+	c.Register(retDue)
+
+	c.RunOnce(context.Background())
+	c.runDueRetention(context.Background(), time.Now())
+	assert.Equal(t, 0, idle.compactCalls)
+	assert.Equal(t, 0, idle.retentionRuns)
+	assert.Equal(t, 1, dirty.compactCalls)
+	assert.Equal(t, 1, retDue.retentionRuns)
 }

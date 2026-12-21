@@ -271,7 +271,7 @@ func TestSlowConsumerFallbackAnd410Gone(t *testing.T) {
 	// Now test in-flight slow consumer whose cursor falls behind AFTER Watch started,
 	// AND compaction advances past its cursor -> must receive 410 Gone!
 	// Advance compaction watermark to 6.
-	_, err = s.db.compact(context.Background())
+	_, err = s.engine.db.compact(context.Background())
 	require.NoError(t, err)
 
 	// Watch starting at compacted RV=1 must fail with 410 Gone.
@@ -298,7 +298,7 @@ func TestSlowConsumerFallbackAnd410Gone(t *testing.T) {
 		require.NoError(t, err)
 	}
 	// Compact twice so watermark advances past burst events.
-	_, err = s.db.compact(context.Background())
+	_, err = s.engine.db.compact(context.Background())
 	require.NoError(t, err)
 
 	// Drain until we see watch.Error with 410 Gone OR all 80 events cleanly.
@@ -515,7 +515,7 @@ func TestFailedAndNoOpWritesDoNotBroadcast(t *testing.T) {
 	require.NoError(t, err)
 
 	// Capture waitChange channel before failed & no-op writes.
-	changed := s.waitChange()
+	changed := s.engine.waitChange()
 
 	// 1. Failed Create (missing UID).
 	_, err = s.Create(context.Background(), &TestKind{

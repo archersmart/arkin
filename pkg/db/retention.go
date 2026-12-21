@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/archersmart/arkin/pkg/db/statements"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -60,7 +61,7 @@ func newRetentionState(policy RetentionPolicy, extraFieldCols map[string]string,
 	}
 	keyCol := "namespace"
 	if policy.KeyField != "" {
-		col, err := resolveAllowedColumn(policy.KeyField, extraFieldCols)
+		col, err := statements.ResolveColumn(policy.KeyField, extraFieldCols)
 		if err != nil {
 			return nil, fmt.Errorf("retention policy KeyField: %w", err)
 		}
@@ -135,12 +136,12 @@ func parseRetentionTimestamp(raw []byte, deleted int16) time.Time {
 // Resources (honoring MinKeepPerKey per KeyField group) and expired Tombstones,
 // advances the Revision Watermark before physical deletion so Revision Numbers
 // remain strictly monotonic, and invalidates Read Cache if any rows were purged.
-func runRetentionPass(ctx context.Context, ts *tableState, now time.Time) (purgedRows int64, purgedBytes int64, err error) {
-	if ts == nil || ts.retention == nil || !ts.retention.policy.active() {
+func (te *tableEngine) runRetentionPass(ctx context.Context, now time.Time) (purgedRows int64, purgedBytes int64, err error) {
+	if te == nil || te.retention == nil || !te.retention.policy.active() {
 		return 0, 0, nil
 	}
 
-	rs := ts.retention
+	rs := te.retention
 	liveMaxAge := rs.policy.MaxAge
 	tombstoneMaxAge := rs.policy.effectiveTombstoneMaxAge()
 	var liveCutoff, tombstoneCutoff time.Time
@@ -150,20 +151,11 @@ func runRetentionPass(ctx context.Context, ts *tableState, now time.Time) (purge
 	if tombstoneMaxAge > 0 {
 		tombstoneCutoff = now.Add(-tombstoneMaxAge)
 	}
-	tableName := ts.tableName
-	quotedTable := fmt.Sprintf(`"%s"`, tableName)
+	tableName := te.tableName
+	stmt := te.db.stmt
 
 	// Scan latest revision (rn = 1) per (namespace, name) using reader pool.
-	scanSQL := fmt.Sprintf(`
-SELECT id, namespace, name, deleted, value, COALESCE(CAST(%s AS TEXT), '')
-FROM (
-    SELECT id, namespace, name, deleted, value, %s,
-           row_number() OVER (PARTITION BY namespace, name ORDER BY id DESC) AS rn
-    FROM %s
-) AS latest
-WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
-
-	rows, err := ts.db.readerDB().QueryContext(ctx, scanSQL)
+	rows, err := te.db.readerDB().QueryContext(ctx, stmt.RetentionScanSQL(rs.keyColumn))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -233,10 +225,10 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 
 	// Execute physical purge under writeMu so no concurrent Create/Update on the
 	// same (namespace, name) can race with deletion or Read Cache invalidation.
-	ts.writeMu.Lock()
-	defer ts.writeMu.Unlock()
+	te.writeMu.Lock()
+	defer te.writeMu.Unlock()
 
-	tx, err := ts.db.sqlDB.BeginTx(ctx, nil)
+	tx, err := te.db.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -246,15 +238,15 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 
 	// On Postgres, acquire the exclusive table lock before deleting or advancing
 	// compaction.id so concurrent peer inserts cannot race with created = 1 uniqueness.
-	if lockSQL := ts.db.stmt.TableLockSQL(); lockSQL != "" {
+	if lockSQL := stmt.TableLockSQL(); lockSQL != "" {
 		if _, err := tx.ExecContext(ctx, lockSQL); err != nil {
 			return 0, 0, err
 		}
 	}
 
-	checkNewerSQL := fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE namespace = $1 AND name = $2 AND id > $3`, quotedTable)
-	sumBytesSQL := fmt.Sprintf(`SELECT COALESCE(SUM(LENGTH(value)), 0) FROM %s WHERE namespace = $1 AND name = $2 AND id <= $3`, quotedTable)
-	deleteSQL := fmt.Sprintf(`DELETE FROM %s WHERE namespace = $1 AND name = $2 AND id <= $3`, quotedTable)
+	checkNewerSQL := stmt.RetentionCheckNewerSQL()
+	sumBytesSQL := stmt.RetentionSumBytesSQL()
+	deleteSQL := stmt.RetentionDeleteSQL()
 
 	var (
 		maxPurgedID int64
@@ -274,7 +266,7 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 		}
 
 		var rowBytes int64
-		if ts.metrics != nil {
+		if te.metrics != nil {
 			_ = tx.QueryRowContext(ctx, sumBytesSQL, c.namespace, c.name, c.id).Scan(&rowBytes)
 		}
 
@@ -305,16 +297,8 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 	// Number so active Watch Streams receive 410 Gone and re-sync cleanly instead
 	// of retaining purged live objects.
 	if maxPurgedID > 0 {
-		maxFn := "MAX"
-		if ts.postgres {
-			maxFn = "GREATEST"
-		}
-		highestSQL := fmt.Sprintf(
-			`SELECT %s(COALESCE((SELECT MAX(id) FROM %s), 0), COALESCE((SELECT id FROM compaction WHERE name = $1), 0))`,
-			maxFn, quotedTable,
-		)
 		var currentHighest int64
-		if err := tx.QueryRowContext(ctx, highestSQL, tableName).Scan(&currentHighest); err != nil {
+		if err := tx.QueryRowContext(ctx, stmt.RetentionHighestRevisionSQL(), tableName).Scan(&currentHighest); err != nil {
 			return 0, 0, err
 		}
 		if maxPurgedID > currentHighest {
@@ -330,18 +314,12 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 			resetRev = newWatermark
 		}
 
-		var watermarkSQL string
-		if ts.postgres {
-			watermarkSQL = `INSERT INTO compaction(name, id) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET id = GREATEST(compaction.id, EXCLUDED.id)`
-		} else {
-			watermarkSQL = `INSERT INTO compaction(name, id) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET id = MAX(compaction.id, excluded.id)`
-		}
-		if _, err := tx.ExecContext(ctx, watermarkSQL, tableName, newWatermark); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt.RetentionUpsertWatermarkSQL(), tableName, newWatermark); err != nil {
 			return 0, 0, err
 		}
 
-		if ts.db.notify {
-			if notifySQL := ts.db.notifySQL(); notifySQL != "" {
+		if te.db.notify {
+			if notifySQL := te.db.notifySQL(); notifySQL != "" {
 				if _, err := tx.ExecContext(ctx, notifySQL); err != nil {
 					return 0, 0, err
 				}
@@ -356,13 +334,13 @@ WHERE rn = 1`, rs.keyColumn, rs.keyColumn, quotedTable)
 	rs.markRun(now)
 
 	if purgedRows > 0 {
-		ts.invalidateCache()
-		ts.ring.Reset(resetRev)
-		ts.broadcastChange()
-		if ts.metrics != nil {
-			ts.metrics.AddCompactionRevisionsPurged(tableName, purgedRows)
+		te.InvalidateCache()
+		te.ring.Reset(resetRev)
+		te.broadcastChange()
+		if te.metrics != nil {
+			te.metrics.AddCompactionRevisionsPurged(tableName, purgedRows)
 			if purgedBytes > 0 {
-				ts.metrics.AddCompactionBytesReclaimed(tableName, purgedBytes)
+				te.metrics.AddCompactionBytesReclaimed(tableName, purgedBytes)
 			}
 		}
 	}

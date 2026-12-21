@@ -115,7 +115,7 @@ func TestMetricsDBQueriesWatchFanoutFallbackAndCompaction(t *testing.T) {
 
 	// Push 5 writes rapidly while not draining wSlow until after ring overflow?
 	// Even simpler: create a new object, let wSlow's cursor lag behind ring baseRev via Reset.
-	s.state.ring.Reset(mustParseInt64(t, curObj.GetResourceVersion()) + 100)
+	s.engine.ring.Reset(mustParseInt64(t, curObj.GetResourceVersion()) + 100)
 	next := curObj.DeepCopyObject().(*TestKind)
 	next.Value = "trigger-fallback"
 	_, err = s.Update(ctx, next)
@@ -131,9 +131,9 @@ func TestMetricsDBQueriesWatchFanoutFallbackAndCompaction(t *testing.T) {
 	assert.GreaterOrEqual(t, metrics.WatchDBFallbacks.Load(), int64(1), "ring miss must increment WatchDBFallbacks")
 
 	// Compaction ticks: tick 1 advances watermark, tick 2 purges intermediate revisions & strips historical created=1 payload.
-	_, err = s.db.compact(ctx)
+	_, err = s.engine.db.compact(ctx)
 	require.NoError(t, err)
-	purged, err := s.db.compact(ctx)
+	purged, err := s.engine.db.compact(ctx)
 	require.NoError(t, err)
 	require.Greater(t, purged, int64(0))
 

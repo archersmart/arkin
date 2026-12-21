@@ -146,15 +146,15 @@ func TestReadCacheWriteThroughRYWAndSharedAcrossHandles(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(f.Close)
 
-	// Open TWO Strategy handles to the same Kind; both must share the same Read Cache via tableState.
+	// Open TWO Strategy handles to the same Kind; both must share the same Read Cache via tableEngine.
 	h1, err := f.NewDBStrategy(&TestKind{})
 	require.NoError(t, err)
 	h2, err := f.NewDBStrategy(&TestKind{})
 	require.NoError(t, err)
 	s1 := h1.(*Strategy)
 	s2 := h2.(*Strategy)
-	assert.Same(t, s1.state, s2.state)
-	assert.NotNil(t, s1.state.cache)
+	assert.Same(t, s1.engine, s2.engine)
+	assert.NotNil(t, s1.engine.cache)
 
 	// Warm the cache on empty table via handle 1.
 	listObj, err := s1.List(context.Background(), "default", storage.ListOptions{})
@@ -258,7 +258,7 @@ func TestReadCacheIncludeAndExcludeKinds(t *testing.T) {
 		cs, err := f.NewDBStrategy(&TestKind{})
 		require.NoError(t, err)
 		s := cs.(*Strategy)
-		assert.Nil(t, s.state.cache, "excluded Kind must not allocate Read Cache")
+		assert.Nil(t, s.engine.cache, "excluded Kind must not allocate Read Cache")
 	})
 
 	t.Run("IncludeKinds allowlist only enables listed kinds", func(t *testing.T) {
@@ -276,7 +276,7 @@ func TestReadCacheIncludeAndExcludeKinds(t *testing.T) {
 
 		cs1, err := fNotIncluded.NewDBStrategy(&TestKind{})
 		require.NoError(t, err)
-		assert.Nil(t, cs1.(*Strategy).state.cache)
+		assert.Nil(t, cs1.(*Strategy).engine.cache)
 
 		fIncluded, err := NewFactory(
 			newTestScheme(),
@@ -292,7 +292,7 @@ func TestReadCacheIncludeAndExcludeKinds(t *testing.T) {
 
 		cs2, err := fIncluded.NewDBStrategy(&TestKind{})
 		require.NoError(t, err)
-		assert.NotNil(t, cs2.(*Strategy).state.cache)
+		assert.NotNil(t, cs2.(*Strategy).engine.cache)
 	})
 }
 
@@ -457,7 +457,7 @@ func TestReadCacheHistoricalListBypassesDBAndReturns410Gone(t *testing.T) {
 	assert.Greater(t, metrics.DBQueries.Load(), dbBefore, "historical List (rev > 0) must query DB directly")
 
 	// Advance compaction watermark to 2 -> List at rev 1 MUST return 410 Gone.
-	_, err = s.db.compact(context.Background())
+	_, err = s.engine.db.compact(context.Background())
 	require.NoError(t, err)
 	_, err = s.List(context.Background(), "default", storage.ListOptions{
 		ResourceVersion: "1",
@@ -585,14 +585,14 @@ func TestReadCacheMaxEntriesPerKind(t *testing.T) {
 	listObj, err := s.List(context.Background(), "default", storage.ListOptions{})
 	require.NoError(t, err)
 	assert.Len(t, listObj.(*TestKindList).Items, 5)
-	assert.LessOrEqual(t, s.state.cache.Len(), 2, "cache must never exceed MaxEntriesPerKind")
+	assert.LessOrEqual(t, s.engine.cache.Len(), 2, "cache must never exceed MaxEntriesPerKind")
 
 	// Get must return every live object accurately (never false-404 on evicted items).
 	for i := range 5 {
 		got, err := s.Get(context.Background(), "default", fmt.Sprintf("cap-%d", i))
 		require.NoError(t, err)
 		assert.Equal(t, fmt.Sprintf("v-%d", i), got.(*TestKind).Value)
-		assert.LessOrEqual(t, s.state.cache.Len(), 2)
+		assert.LessOrEqual(t, s.engine.cache.Len(), 2)
 	}
 
 	// Genuine missing item still returns NotFound.

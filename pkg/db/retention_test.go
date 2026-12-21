@@ -329,7 +329,7 @@ func TestRetentionPolicyRunsOnIdleTableAndValidatesKeyField(t *testing.T) {
 		require.NoError(t, err)
 
 		// Explicitly clear dirty flag to simulate an idle table that had no recent writes.
-		s.state.dirty.Store(compactionClean)
+		s.engine.dirty.Store(compactionClean)
 
 		require.Eventually(t, func() bool {
 			_, err := s.Get(context.Background(), "default", "idle-old")
@@ -485,8 +485,8 @@ func TestRetentionLivePurgeNotifiesActiveWatcherWith410Gone(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 
 	// Trigger retention pass directly: purges exp-watch, advances compaction watermark,
-	// resets ts.ring, and calls broadcastChange().
-	purged, _, err := runRetentionPass(ctx, s.state, now)
+	// resets engine ring, and calls broadcastChange().
+	purged, _, err := s.engine.runRetentionPass(ctx, now)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), purged)
 
@@ -599,20 +599,21 @@ func TestRetentionPostgresAcquiresTableLockBeforeDeleteAndWatermark(t *testing.T
 	rs, err := newRetentionState(RetentionPolicy{MaxAge: time.Hour}, nil, time.Minute)
 	require.NoError(t, err)
 
-	ts := &tableState{
+	te := &tableEngine{
 		tableName: "events",
-		postgres:  true,
+		dialect:   postgresDialectInstance,
 		db: db{
 			sqlDB:     sqlDB,
 			readSQLDB: sqlDB,
 			stmt:      statements.New("events", nil, true),
+			dialect:   postgresDialectInstance,
 		},
 		ring:      newWatchRing(16),
 		broadcast: make(chan struct{}),
 		retention: rs,
 	}
 
-	purged, _, err := runRetentionPass(context.Background(), ts, time.Now().UTC())
+	purged, _, err := te.runRetentionPass(context.Background(), time.Now().UTC())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), purged)
 

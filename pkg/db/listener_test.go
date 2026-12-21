@@ -140,23 +140,23 @@ func TestListenerNotifiesAgainAfterTheDebouncePasses(t *testing.T) {
 }
 
 func TestWatchPollDelay(t *testing.T) {
-	// Single-process SQLite (!postgres): idle polling is completely disabled.
-	sqliteStrat := &Strategy{postgres: false}
-	assert.Equal(t, time.Duration(0), sqliteStrat.watchPollDelay())
+	// Single-process SQLite: idle polling is completely disabled.
+	sqliteEngine := &tableEngine{dialect: sqliteDialectInstance}
+	assert.Equal(t, time.Duration(0), sqliteEngine.WatchPollDelay())
 
 	// Postgres without a listener: falls back to short poll.
-	s := &Strategy{postgres: true}
-	assert.Equal(t, fallbackWatchPollInterval, s.watchPollDelay())
+	te := &tableEngine{dialect: postgresDialectInstance}
+	assert.Equal(t, fallbackWatchPollInterval, te.WatchPollDelay())
 
 	// Postgres with disconnected listener: still falls back to short poll.
 	l := NewListener("")
-	s.listener = l
-	assert.Equal(t, fallbackWatchPollInterval, s.watchPollDelay())
+	te.listener = l
+	assert.Equal(t, fallbackWatchPollInterval, te.WatchPollDelay())
 
 	// Postgres with connected listener: long jittered safety-net poll.
 	l.connected.Store(true)
 	for range 100 {
-		delay := s.watchPollDelay()
+		delay := te.WatchPollDelay()
 		assert.GreaterOrEqual(t, delay, watchPollInterval)
 		assert.Less(t, delay, watchPollInterval+watchPollInterval/4)
 	}
@@ -603,8 +603,8 @@ func TestPostgresStatementsDoNotDependOnPoolSize(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(s.Destroy)
 
-	assert.NotEmpty(t, s.db.stmt.NotifySQL(), "a write would announce nothing")
-	assert.NotEmpty(t, s.db.stmt.TableLockSQL(), "a write would not take the table lock")
+	assert.NotEmpty(t, s.engine.db.stmt.NotifySQL(), "a write would announce nothing")
+	assert.NotEmpty(t, s.engine.db.stmt.TableLockSQL(), "a write would not take the table lock")
 }
 
 // TestRefreshWakesParkedWatches covers promotion to leader. A watch parked on the
@@ -635,7 +635,7 @@ func TestRefreshWakesParkedWatches(t *testing.T) {
 	obj := newTestKind("behind")
 	value, err := json.Marshal(obj)
 	require.NoError(t, err)
-	quiet := s.db
+	quiet := s.engine.db
 	quiet.notify = false
 	_, err = quiet.insert(t.Context(), record{name: obj.Name, namespace: obj.Namespace, uid: string(obj.UID), created: 1, value: value})
 	require.NoError(t, err)
