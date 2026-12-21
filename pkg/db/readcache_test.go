@@ -2,11 +2,14 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/archersmart/arkin/pkg/types"
 	"github.com/stretchr/testify/assert"
@@ -794,4 +797,69 @@ func TestReadCacheBoundedConcurrentGetVsUpdateDeleteNoStaleOrGhost(t *testing.T)
 			assert.Equal(t, latest[i].ResourceVersion, got.GetResourceVersion())
 		}
 	}
+}
+
+func TestReadCacheCanonicalJSONRoundTripPreservesTimeDeepEqual(t *testing.T) {
+	if testIsPostgres() {
+		t.Skip("SQLite Read Cache canonical JSON round-trip test")
+	}
+
+	f, err := NewFactory(
+		newTestScheme(),
+		"sqlite://"+filepath.Join(t.TempDir(), "rc-canonical-time.db"),
+		WithDisableCompaction(),
+		WithReadCache(ReadCacheOptions{Enabled: true}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(f.Close)
+
+	cs, err := f.NewDBStrategy(&TestKind{})
+	require.NoError(t, err)
+	s := cs.(*Strategy)
+
+	// Use a timestamp with non-zero nanoseconds, monotonic reading, and non-UTC timezone.
+	loc := time.FixedZone("UTC+8", 8*3600)
+	ts := metav1.NewTime(time.Now().In(loc).Add(123456789 * time.Nanosecond))
+
+	created, err := s.Create(context.Background(), &TestKind{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "canon-1",
+			Namespace:         "default",
+			UID:               "uid-canon-1",
+			CreationTimestamp: ts,
+		},
+		Value: "v1",
+	})
+	require.NoError(t, err)
+
+	// Simulate an HTTP client round-tripping the object through JSON before calling Update.
+	wireBytes, err := json.Marshal(created)
+	require.NoError(t, err)
+	var wireCopy TestKind
+	require.NoError(t, json.Unmarshal(wireBytes, &wireCopy))
+
+	cached, err := s.Get(context.Background(), "default", "canon-1")
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(&wireCopy, cached),
+		"ReadCache Create entry must equal JSON round-tripped object (wire=%+v cached=%+v)", &wireCopy, cached)
+
+	// Update with a fresh non-UTC nanosecond timestamp in DeletionTimestamp + Finalizer.
+	upd := cached.DeepCopyObject().(*TestKind)
+	delTS := metav1.NewTime(time.Now().In(loc).Add(987654321 * time.Nanosecond))
+	upd.DeletionTimestamp = &delTS
+	upd.Finalizers = []string{"arkin.io/keep"}
+	upd.Value = "v2"
+
+	updated, err := s.Update(context.Background(), upd)
+	require.NoError(t, err)
+
+	wireBytes2, err := json.Marshal(updated)
+	require.NoError(t, err)
+	var wireCopy2 TestKind
+	require.NoError(t, json.Unmarshal(wireBytes2, &wireCopy2))
+
+	cached2, err := s.Get(context.Background(), "default", "canon-1")
+	require.NoError(t, err)
+	assert.True(t, reflect.DeepEqual(&wireCopy2, cached2),
+		"ReadCache Update entry must equal JSON round-tripped object (wire=%+v cached=%+v)", &wireCopy2, cached2)
 }
