@@ -10,7 +10,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
-	"k8s.io/apiserver/pkg/storage"
 )
 
 type ValidateDeleter interface {
@@ -57,13 +56,13 @@ func (a *DeleteAdapter) Delete(ctx context.Context, name string, deleteValidatio
 	if options == nil {
 		options = metav1.NewDeleteOptions(0)
 	}
-	var preconditions storage.Preconditions
-	if options.Preconditions != nil {
-		preconditions.UID = options.Preconditions.UID
-		preconditions.ResourceVersion = options.Preconditions.ResourceVersion
-		if err := preconditions.Check(name, obj); err != nil {
-			return nil, false, err
-		}
+
+	graceful, gracefulPending, err := rest.BeforeDelete(a, ctx, obj, options)
+	if err != nil {
+		return nil, false, err
+	}
+	if gracefulPending {
+		return obj, false, nil
 	}
 
 	if deleteValidation != nil {
@@ -73,12 +72,7 @@ func (a *DeleteAdapter) Delete(ctx context.Context, name string, deleteValidatio
 		}
 	}
 
-	_, _, err = rest.BeforeDelete(a, ctx, obj, options)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if !obj.GetDeletionTimestamp().IsZero() {
+	if !graceful && !obj.GetDeletionTimestamp().IsZero() {
 		return obj, false, nil
 	}
 
@@ -88,13 +82,21 @@ func (a *DeleteAdapter) Delete(ctx context.Context, name string, deleteValidatio
 		}
 	}
 
-	now := metav1.Now()
-	obj.SetDeletionTimestamp(&now)
+	if obj.GetDeletionTimestamp().IsZero() {
+		now := metav1.Now()
+		obj.SetDeletionTimestamp(&now)
+	}
 
 	if len(options.DryRun) != 0 && options.DryRun[0] == metav1.DryRunAll {
 		return obj, false, nil
 	}
 
 	newObj, err := a.strategy.Delete(ctx, obj)
-	return newObj, true, err
+	if err != nil {
+		return newObj, false, err
+	}
+
+	// Report immediate deletion only when no graceful delete or pending finalizers remain.
+	deletedImmediately := !graceful && len(obj.GetFinalizers()) == 0 && (newObj == nil || len(newObj.GetFinalizers()) == 0)
+	return newObj, deletedImmediately, nil
 }

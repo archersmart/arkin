@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -56,6 +57,8 @@ type Config struct {
 	DefaultOptions        *options.RecommendedOptions
 	AuditConfig           *options.AuditOptions
 	IgnoreStartFailure    bool
+	DisableOpenAPIV2      bool
+	DisableDirectLoopback bool
 	ReadinessCheckers     []healthz.HealthChecker
 }
 
@@ -107,15 +110,17 @@ func New(config *Config) (*Server, error) {
 	opts.Authentication.SkipInClusterLookup = !config.SupportAPIAggregation
 	opts.Authentication.RemoteKubeConfigFileOptional = !config.SupportAPIAggregation
 
-	if err := opts.SecureServing.MaybeDefaultWithSelfSignedCerts("localhost", nil, []net.IP{netutils.ParseIPSloppy("127.0.0.1")}); err != nil {
+	if err := maybeDefaultWithECDSASelfSignedCerts(opts.SecureServing.SecureServingOptions, "localhost", nil, []net.IP{netutils.ParseIPSloppy("127.0.0.1")}); err != nil {
 		return nil, fmt.Errorf("error creating self-signed certificates: %v", err)
 	}
 
 	serverConfig := server.NewRecommendedConfig(*config.CodecFactory)
 	serverConfig.ClientConfig = generateDummyKubeconfig()
-	serverConfig.OpenAPIConfig = server.DefaultOpenAPIConfig(config.OpenAPIConfig, openapi.NewDefinitionNamer(config.Scheme))
-	serverConfig.OpenAPIConfig.Info.Title = config.Name
-	serverConfig.OpenAPIConfig.Info.Version = config.Version
+	if !config.DisableOpenAPIV2 {
+		serverConfig.OpenAPIConfig = server.DefaultOpenAPIConfig(config.OpenAPIConfig, openapi.NewDefinitionNamer(config.Scheme))
+		serverConfig.OpenAPIConfig.Info.Title = config.Name
+		serverConfig.OpenAPIConfig.Info.Version = config.Version
+	}
 	serverConfig.OpenAPIV3Config = server.DefaultOpenAPIV3Config(config.OpenAPIConfig, openapi.NewDefinitionNamer(config.Scheme))
 	serverConfig.OpenAPIV3Config.Info.Title = config.Name
 	serverConfig.OpenAPIV3Config.Info.Version = config.Version
@@ -160,11 +165,15 @@ func New(config *Config) (*Server, error) {
 	}
 
 	err := serverConfig.AddPostStartHook("save loopback", func(context server.PostStartHookContext) error {
-		result.Loopback = context.LoopbackClientConfig
+		loopback := rest.CopyConfig(context.LoopbackClientConfig)
 		// Force JSON since kinm does not support protobuf (NoProtobufSerializer), but
 		// client-go >= 0.32 defaults to protobuf for some resources.
-		result.Loopback.ContentType = runtime.ContentTypeJSON
-		result.Loopback.AcceptContentTypes = runtime.ContentTypeJSON
+		loopback.ContentType = runtime.ContentTypeJSON
+		loopback.AcceptContentTypes = runtime.ContentTypeJSON
+		if !config.DisableDirectLoopback {
+			loopback.WrapTransport = wrapDirectLoopback(result.GenericAPIServer.Handler, loopback.WrapTransport)
+		}
+		result.Loopback = loopback
 		close(result.started)
 		return nil
 	})
@@ -204,18 +213,32 @@ func New(config *Config) (*Server, error) {
 func (s *Server) Handler(ctx context.Context) http.Handler {
 	readyServer := s.GenericAPIServer.PrepareRun()
 
+	startDone := make(chan error, 1)
 	go func() {
 		err := readyServer.RunWithContext(ctx)
-		if err != nil {
+		if err != nil && !isGracefulShutdownErr(ctx, err) {
+			select {
+			case startDone <- err:
+			default:
+			}
 			if s.config.IgnoreStartFailure {
 				logrus.Errorf("Failed to run api server: %v", err)
 			} else {
 				logrus.Fatalf("Failed to run api server: %v", err)
 			}
+			return
+		}
+		select {
+		case startDone <- err:
+		default:
 		}
 	}()
 
-	<-s.started
+	select {
+	case <-s.started:
+	case <-startDone:
+	case <-ctx.Done():
+	}
 
 	handler := addResponseHeader(readyServer.Handler)
 	for i := len(s.config.Middleware) - 1; i >= 0; i-- {
@@ -236,7 +259,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go func() {
 		logrus.Infof("Listening on %s", address)
-		if err := httpServer.ListenAndServe(); err != nil {
+		if err := httpServer.ListenAndServe(); err != nil && !stderrors.Is(err, http.ErrServerClosed) {
 			if s.config.IgnoreStartFailure {
 				logrus.Errorf("Failed to run http api server: %v", err)
 			} else {
@@ -247,10 +270,20 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go func() {
 		<-ctx.Done()
-		httpServer.Close()
+		_ = httpServer.Close()
 	}()
 
 	return nil
+}
+
+func isGracefulShutdownErr(ctx context.Context, err error) bool {
+	if stderrors.Is(err, http.ErrServerClosed) {
+		return true
+	}
+	if ctx.Err() != nil && stderrors.Is(err, context.Canceled) {
+		return true
+	}
+	return false
 }
 
 func generateDummyKubeconfig() *rest.Config {

@@ -38,13 +38,20 @@ type Watcher interface {
 }
 
 type WatchAdapter struct {
-	strategy Watcher
+	strategy        Watcher
+	namespaceScoped bool
+	scopedCached    bool
 }
 
 func NewWatch(strategy Watcher) *WatchAdapter {
-	return &WatchAdapter{
+	adapter := &WatchAdapter{
 		strategy: strategy,
 	}
+	if strategy != nil {
+		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
+		adapter.scopedCached = true
+	}
+	return adapter
 }
 
 func (w *WatchAdapter) Watch(ctx context.Context, options *metainternalversion.ListOptions) (watch.Interface, error) {
@@ -84,13 +91,13 @@ func (w *WatchAdapter) WatchPredicate(ctx context.Context, p storage.SelectionPr
 }
 
 func (w *WatchAdapter) NamespaceScoped() bool {
-	if o, ok := w.strategy.(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if w == nil {
+		return true
 	}
-	if o, ok := w.strategy.New().(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if w.scopedCached {
+		return w.namespaceScoped
 	}
-	return true
+	return resolveNamespaceScoped(w.strategy)
 }
 
 func (w *WatchAdapter) predicate(label labels.Selector, field fields.Selector) storage.SelectionPredicate {

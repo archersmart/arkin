@@ -17,7 +17,6 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
-	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
 var (
@@ -75,14 +74,9 @@ func (t *Strategy) toPublic(ctx context.Context, obj runtime.Object, err error, 
 	if err != nil {
 		// if err is a not found error, translate its Kind back to the public version
 		if apierrors.IsNotFound(err) {
-			gvk, err := apiutil.GVKForObject(t.translator.NewPublic(), t.strategy.Scheme())
-			if err != nil {
-				return nil, err
-			}
-
 			return nil, apierrors.NewNotFound(schema.GroupResource{
-				Group:    gvk.Group,
-				Resource: strings.ToLower(guessPluralName(gvk.Kind)),
+				Group:    t.pubGVK.Group,
+				Resource: strings.ToLower(guessPluralName(t.pubGVK.Kind)),
 			}, name)
 		}
 		return nil, err
@@ -100,12 +94,18 @@ func (t *Strategy) toPublic(ctx context.Context, obj runtime.Object, err error, 
 	if len(objs) > 0 {
 		return objs[0], nil
 	}
-	return nil, apierrors.NewNotFound(schema.GroupResource{}, name)
+	return nil, apierrors.NewNotFound(schema.GroupResource{
+		Group:    t.pubGVK.Group,
+		Resource: strings.ToLower(guessPluralName(t.pubGVK.Kind)),
+	}, name)
 }
 
 func (t *Strategy) Create(ctx context.Context, object types.Object) (types.Object, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateCreate", trace.WithAttributes(kotel.ObjectToAttributes(object, attribute.String("gvk", t.pubGVK.String()))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateCreate", trace.WithAttributes(kotel.ObjectToAttributes(object, attribute.String("gvk", t.pubGVK.String()))...))
+		defer span.End()
+	}
 
 	newObj, err := t.fromPublic(ctx, object)
 	if err != nil {
@@ -120,8 +120,15 @@ func (t *Strategy) New() types.Object {
 }
 
 func (t *Strategy) Get(ctx context.Context, namespace, name string) (types.Object, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateGet", trace.WithAttributes(kotel.ObjectToAttributes(t.translator.NewPublic(), attribute.String("gvk", t.pubGVK.String()))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		attrs := []attribute.KeyValue{attribute.String("gvk", t.pubGVK.String())}
+		if namespace != "" {
+			attrs = append(attrs, attribute.String("namespace", namespace))
+		}
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateGet", trace.WithAttributes(attrs...))
+		defer span.End()
+	}
 
 	newNamespace, newName, err := t.translator.FromPublicName(ctx, namespace, name)
 	if err != nil {
@@ -141,8 +148,11 @@ func (t *Strategy) fromPublic(ctx context.Context, obj types.Object) (types.Obje
 }
 
 func (t *Strategy) Update(ctx context.Context, obj types.Object) (types.Object, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateUpdate", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateUpdate", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
+		defer span.End()
+	}
 
 	newObj, err := t.fromPublic(ctx, obj)
 	if err != nil {
@@ -153,8 +163,11 @@ func (t *Strategy) Update(ctx context.Context, obj types.Object) (types.Object, 
 }
 
 func (t *Strategy) UpdateStatus(ctx context.Context, obj types.Object) (types.Object, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateUpdateStatus", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateUpdateStatus", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
+		defer span.End()
+	}
 
 	newObj, err := t.fromPublic(ctx, obj)
 	if err != nil {
@@ -167,6 +180,12 @@ func (t *Strategy) UpdateStatus(ctx context.Context, obj types.Object) (types.Ob
 	objs, err := t.toPublicObjects(ctx, o)
 	if err != nil {
 		return nil, err
+	}
+	if len(objs) == 0 {
+		return nil, apierrors.NewNotFound(schema.GroupResource{
+			Group:    t.pubGVK.Group,
+			Resource: strings.ToLower(guessPluralName(t.pubGVK.Kind)),
+		}, obj.GetName())
 	}
 	return objs[0], nil
 }
@@ -206,8 +225,11 @@ func (t *Strategy) toPublicList(ctx context.Context, obj types.ObjectList) (type
 }
 
 func (t *Strategy) List(ctx context.Context, namespace string, opts storage.ListOptions) (types.ObjectList, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateList", trace.WithAttributes(kotel.ListOptionsToAttributes(opts, attribute.String("gvk", t.pubGVK.String()), attribute.String("namespace", namespace))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateList", trace.WithAttributes(kotel.ListOptionsToAttributes(opts, attribute.String("gvk", t.pubGVK.String()), attribute.String("namespace", namespace))...))
+		defer span.End()
+	}
 
 	namespace, opts, err := t.translateListOpts(ctx, namespace, opts)
 	if err != nil {
@@ -225,8 +247,11 @@ func (t *Strategy) NewList() types.ObjectList {
 }
 
 func (t *Strategy) Delete(ctx context.Context, obj types.Object) (types.Object, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateDelete", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateDelete", trace.WithAttributes(kotel.ObjectToAttributes(obj, attribute.String("gvk", t.pubGVK.String()))...))
+		defer span.End()
+	}
 
 	newObj, err := t.fromPublic(ctx, obj)
 	if err != nil {
@@ -262,8 +287,11 @@ func (t *Strategy) translateListOpts(ctx context.Context, namespace string, opts
 }
 
 func (t *Strategy) Watch(ctx context.Context, namespace string, opts storage.ListOptions) (<-chan watch.Event, error) {
-	ctx, span := kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateWatch", trace.WithAttributes(kotel.ListOptionsToAttributes(opts, attribute.String("gvk", t.pubGVK.String()), attribute.String("namespace", namespace))...))
-	defer span.End()
+	if kotel.Enabled(ctx, kotel.LevelVerbose) {
+		var span trace.Span
+		ctx, span = kotel.StartSpanLevelIfParent(ctx, tracer, kotel.LevelVerbose, "translateWatch", trace.WithAttributes(kotel.ListOptionsToAttributes(opts, attribute.String("gvk", t.pubGVK.String()), attribute.String("namespace", namespace))...))
+		defer span.End()
+	}
 
 	namespace, newOpts, err := t.translateListOpts(ctx, namespace, opts)
 	if err != nil {
@@ -279,7 +307,29 @@ func (t *Strategy) Watch(ctx context.Context, namespace string, opts storage.Lis
 	go func() {
 		defer close(result)
 
-		for event := range w {
+		send := func(ev watch.Event) bool {
+			select {
+			case result <- ev:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		for {
+			var (
+				event watch.Event
+				ok    bool
+			)
+			select {
+			case <-ctx.Done():
+				return
+			case event, ok = <-w:
+				if !ok {
+					return
+				}
+			}
+
 			switch event.Type {
 			case watch.Bookmark:
 				newObj := t.translator.NewPublic()
@@ -287,35 +337,41 @@ func (t *Strategy) Watch(ctx context.Context, namespace string, opts storage.Lis
 				if err == nil {
 					newObj.SetResourceVersion(m.GetResourceVersion())
 					event.Object = newObj
-					result <- event
+					if !send(event) {
+						return
+					}
 				}
-			case watch.Added:
-				fallthrough
-			case watch.Deleted:
-				fallthrough
-			case watch.Modified:
+			case watch.Added, watch.Deleted, watch.Modified:
 				objs, err := t.toPublicObjects(ctx, event.Object)
 				if err != nil {
-					result <- watch.Event{
+					if !send(watch.Event{
 						Type:   watch.Error,
 						Object: &apierrors.NewInternalError(err).ErrStatus,
+					}) {
+						return
 					}
 					continue
 				}
 
 				for _, obj := range objs {
 					if ok, err := opts.Predicate.Matches(obj); err != nil {
-						result <- watch.Event{
+						if !send(watch.Event{
 							Type:   watch.Error,
 							Object: &apierrors.NewInternalError(err).ErrStatus,
+						}) {
+							return
 						}
 					} else if ok {
 						event.Object = obj
-						result <- event
+						if !send(event) {
+							return
+						}
 					}
 				}
 			default:
-				result <- event
+				if !send(event) {
+					return
+				}
 			}
 		}
 	}()

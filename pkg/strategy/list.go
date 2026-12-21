@@ -31,14 +31,21 @@ type Lister interface {
 
 type ListAdapter struct {
 	*TableAdapter
-	strategy Lister
+	strategy        Lister
+	namespaceScoped bool
+	scopedCached    bool
 }
 
 func NewList(strategy Lister) *ListAdapter {
-	return &ListAdapter{
+	adapter := &ListAdapter{
 		TableAdapter: NewTable(strategy),
 		strategy:     strategy,
 	}
+	if strategy != nil {
+		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
+		adapter.scopedCached = true
+	}
+	return adapter
 }
 
 func (l *ListAdapter) List(ctx context.Context, options *metainternalversion.ListOptions) (runtime.Object, error) {
@@ -58,13 +65,13 @@ func (l *ListAdapter) List(ctx context.Context, options *metainternalversion.Lis
 }
 
 func (l *ListAdapter) NamespaceScoped() bool {
-	if o, ok := l.strategy.(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if l == nil {
+		return true
 	}
-	if o, ok := l.strategy.New().(types.NamespaceScoper); ok {
-		return o.NamespaceScoped()
+	if l.scopedCached {
+		return l.namespaceScoped
 	}
-	return true
+	return resolveNamespaceScoped(l.strategy)
 }
 
 func (l *ListAdapter) predicate(label labels.Selector, field fields.Selector) storage.SelectionPredicate {
