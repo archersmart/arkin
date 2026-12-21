@@ -138,13 +138,8 @@ make bench          # Run 54-CRD benchmarks
 
 ## Documentation
 
-- **PRD**: [English](docs/PRD.md) | [简体中文](docs/zh-CN/PRD.md)
-- **Glossary**: [English](GLOSSARY.md) | [简体中文](GLOSSARY.zh-CN.md)
-- **ADRs**:
-  - ADR-0001 Three-Layer Compatibility: [EN](docs/adr/0001-three-layer-compatibility.md) | [ZH](docs/zh-CN/adr/0001-three-layer-compatibility.md)
-  - ADR-0002 Opt-In Read Cache: [EN](docs/adr/0002-opt-in-read-cache-for-direct-sql-safety.md) | [ZH](docs/zh-CN/adr/0002-opt-in-read-cache-for-direct-sql-safety.md)
-  - ADR-0003 Direct Loopback: [EN](docs/adr/0003-direct-loopback-via-wrap-transport.md) | [ZH](docs/zh-CN/adr/0003-direct-loopback-via-wrap-transport.md)
-  - ADR-0004 SQLite Writer & WAL Reader Pool: [EN](docs/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md) | [ZH](docs/zh-CN/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md)
+- [Product Requirements (PRD)](docs/PRD.md)
+- [Glossary](GLOSSARY.md)
 
 ---
 
