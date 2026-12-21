@@ -1,3 +1,5 @@
+[English](GLOSSARY.md) | [简体中文](GLOSSARY.zh-CN.md)
+
 # Arkin
 
 Arkin is an embedded Kubernetes-style resource storage and API plane for local desktop and cloud deployments. It preserves full wire, schema, and package compatibility with `kinm` while delivering order-of-magnitude gains in read throughput, watch efficiency, startup speed, and reliability.

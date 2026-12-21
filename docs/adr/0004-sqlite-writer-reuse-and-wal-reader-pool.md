@@ -2,18 +2,20 @@
 status: accepted
 ---
 
-# SQLite Writer 复用 `Factory.SQLDB` 与文件型 WAL 独立只读连接池
+[English](0004-sqlite-writer-reuse-and-wal-reader-pool.md) | [简体中文](../zh-CN/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md)
 
-在 SQLite 后端下，`arkin` 固定将对外暴露的 `Factory.SQLDB` 作为唯一的 **Writer 连接池**（`MaxOpenConns(1)`、`ConnMaxLifetime(0)`），仅对启用 WAL 模式的文件型数据库额外创建独立的只读 **Reader 连接池**（`mode=ro` / `PRAGMA query_only=ON`，默认 4–8 连接）；`:memory:` 数据库自动退化为读写共用 `Factory.SQLDB`。
+# SQLite Writer Reuse of `Factory.SQLDB` and Independent WAL Reader Pool
+
+On SQLite, `arkin` keeps the exported `Factory.SQLDB` as the sole **Writer pool** (`MaxOpenConns(1)`, `ConnMaxLifetime(0)`, `_txlock=immediate`), and automatically opens an independent read-only **Reader pool** (`mode=ro` / `PRAGMA query_only=ON`, default 4 connections) for file-backed WAL databases; `:memory:` databases fall back to sharing `Factory.SQLDB`.
 
 ## Considered Options
 
-- **保持单一连接池（`MaxOpenConns(1)`）**：所有并发 `Get`/`List`/`Watch` 读取全部排队等待写事务与后台 Compaction，高并发下读尾延迟恶化严重。
-- **为 `arkin` 内部另建私有 Writer 连接池，与 `Factory.SQLDB` 分离**：会破坏 `archer` 现有故障注入测试（测试直接对 `Factory.SQLDB` 执行 `SetMaxOpenConns(1)`、`PRAGMA query_only = ON` 和 `Close()` 来模拟只读或断库），同时在 SQLite 上引入两个连接池竞争写锁的风险。
-- **Writer 复用 `Factory.SQLDB` + 文件型 WAL 独立 Reader Pool（已采纳）**：写路径 100% 尊重调用方对 `Factory.SQLDB` 的配置与故障注入；WAL 下并发读走只读池不阻塞于写入或 Compaction；`ConnMaxLifetime(0)` 避免每 3 分钟重建唯一连接导致页缓存清空或内存库丢失。
+- **Keep a single connection pool (`MaxOpenConns(1)`)**: Serializes all concurrent `Get`, `List`, and `Watch` reads behind write transactions and background compaction, severely hurting read tail latency.
+- **Open a separate internal Writer pool distinct from `Factory.SQLDB`**: Breaks `archer`'s fault-injection tests (which run `SetMaxOpenConns(1)`, `PRAGMA query_only = ON`, and `Close()` directly on `Factory.SQLDB`) and introduces two pools competing for SQLite's write lock.
+- **Reuse `Factory.SQLDB` as Writer + independent file-WAL Reader pool (chosen)**: Write paths honor caller configuration and fault injection on `Factory.SQLDB` 100%; concurrent WAL reads execute without blocking on writes or compaction; `ConnMaxLifetime(0)` prevents 3-minute connection recycling from flushing SQLite's page cache or destroying `:memory:` databases.
 
 ## Consequences
 
-- `Factory.Close()` 负责同时关闭 Writer 与 Reader 连接池，且 `Strategy.Destroy()` 不得关闭共享连接池（修复原版 `kinm` 单个策略销毁拖垮全部 54 张表的缺陷）。
-- 当调用方在测试中直接关闭 `Factory.SQLDB` 时，写路径立即失败，读路径亦应提供配置开关或健康联动以确保故障注入行为可预测。
-- 写事务在 SQLite 上采用 `BEGIN IMMEDIATE` 配合合适的 `busy_timeout`，消除并发升级写锁触发的 `SQLITE_BUSY` 立即失败。
+- `Factory.Close()` closes both Writer and Reader pools; `Strategy.Destroy()` never closes shared pools (fixing the baseline `kinm` bug where destroying one strategy broke all 54 tables).
+- SQLite write transactions use `BEGIN IMMEDIATE` (`_txlock=immediate`) with configurable WAL pragmas (`busy_timeout`, `cache_size`, `temp_store=MEMORY`, validated `synchronous`) to eliminate lock-upgrade `SQLITE_BUSY` failures.
+- Callers can opt out of the Reader pool via `WithDisableReaderPool()` when strict single-connection behavior is required.

@@ -2,18 +2,20 @@
 status: accepted
 ---
 
-# 三层零破坏兼容契约（Three-Layer `kinm` Compatibility）
+[English](0001-three-layer-kinm-compatibility.md) | [简体中文](../zh-CN/adr/0001-three-layer-kinm-compatibility.md)
 
-`arkin` 将在 Go 包接口、磁盘数据库与直连 SQL 表契约、以及 Kubernetes 线协议三个层面保持与 `kinm`（基线 `2231aa14b6a7`）100% 兼容，所有新能力均以增量可选（Additive）接口提供，以便 `archer` 在零业务代码改动的前提下完成平滑替换。
+# Three-Layer Zero-Breaking `kinm` Compatibility
+
+`arkin` maintains 100% compatibility with `kinm` (baseline `2231aa14b6a7`) across three layers—Go package APIs, on-disk database and direct-SQL table contracts, and Kubernetes wire protocols—while exposing all new capabilities strictly as additive opt-in APIs so `archer` can adopt `arkin` with zero business-logic changes.
 
 ## Considered Options
 
-- **仅保留 K8s 线协议，重写全新表结构与 Go API**：能彻底摆脱追加历史表的历史包袱（例如拆分为当前态表与变更日志表），但会直接破坏 `archer` 现有 54 个 Kind 的接入代码、已落盘用户 SQLite 数据文件以及 `channelreceipts`、`resourceevents`、`local_credentials` 等直连 `Factory.SQLDB`/`Factory.DB` 的查询与迁移逻辑。
-- **保留 Go API 与 K8s 协议，但改造底层表结构**：仍会破坏 `archer` 的直连 SQL 读取、物理清理、离线凭证恢复与单测固件，需要同步大规模改造上游产品。
-- **三层全兼容 + 增量能力演进（已采纳）**：保留 6 个公开包签名、`Factory.DB`/`Factory.SQLDB` 暴露、小写 Kind 表名与核心列语义，通过新增索引、专用 `get` 路径、动态 SQL、清空历史 `created=1` 行 `value`、Watch 环形缓冲及可选 Read Cache 在不破坏契约的前提下实现数量级性能跃升。
+- **Keep only the Kubernetes wire protocol and redesign both storage tables and Go APIs**: Would eliminate append-only table baggage (for example, splitting current-state and history tables), but would immediately break `archer`'s 54 registered Kinds, existing on-disk SQLite databases, and direct-SQL modules (`channelreceipts`, `resourceevents`, `local_credentials`) coupled to `Factory.SQLDB` / `Factory.DB`.
+- **Keep Go APIs and Kubernetes wire protocol while changing the underlying table layout**: Still breaks `archer`'s direct-SQL readers, physical retention purgers, offline credential recovery, and test fixtures, forcing a large coordinated rewrite upstream.
+- **Three-layer compatibility + additive evolution (chosen)**: Preserves all 6 public package signatures, `Factory.DB`/`Factory.SQLDB` exposure, lowercase Kind table names, and core column semantics while achieving order-of-magnitude gains via composite indexes, a dedicated single-row `get` query, dynamic SQL, clearing historical `created=1` row values, Watch ring-buffer fanout, Direct Loopback, and opt-in Read Cache.
 
 ## Consequences
 
-- `archer` 仅需在 `go.mod` 中替换依赖即可全量通过现有 SQLite/Postgres 测试与老库无损升级。
-- 表结构变更仅允许严格向后兼容的增量调整（如新增索引、Postgres 主键升 `BIGINT`、清空已过期非最新行的 `value`），不得删除或重命名既有核心列。
-- 原版 `kinm` 的明确缺陷（空表 `Revision Number` 归零、Watch 漏报 `410 Gone`、漏检 `rows.Err()`、`!=` 选择器失效）按 Bug 修复处理，不视为破坏性变更。
+- `archer` can switch its 6 `kinm` package imports to `github.com/archersmart/arkin` with zero business-code edits and pass its existing SQLite/Postgres test suites and database upgrade checks.
+- Schema changes must remain strictly backward-compatible and additive (such as new indexes, Postgres `BIGINT` widening, and clearing `value` on compacted historical non-latest rows); existing core columns are never dropped or renamed.
+- Clear defects in baseline `kinm` (empty-table **Revision Number** reset, missed `410 Gone` on Watch, unchecked `rows.Err()`, broken `!=` field selector) are treated as bug fixes rather than breaking changes.

@@ -2,17 +2,19 @@
 status: accepted
 ---
 
-# 默认安全直读与增量开启 Read Cache（Opt-In Read Cache for Direct-SQL Safety）
+[English](0002-opt-in-read-cache-for-direct-sql-safety.md) | [简体中文](../zh-CN/adr/0002-opt-in-read-cache-for-direct-sql-safety.md)
 
-`arkin` 在默认配置下不开启跨请求的内存 **Read Cache**（`Get`/`List` 直接走优化后的索引 SQL，仅默认启用无脏读风险的 **Watch Stream** 内存环形缓冲扇出），而是提供显式可选的 `WithReadCache` 策略（支持按 Kind 排除或白名单，并提供 `Factory.Invalidate` 主动失效钩子）。
+# Opt-In Read Cache for Direct-SQL Safety
+
+`arkin` keeps cross-request in-memory **Read Cache** disabled by default—routing `Get` and `List` to the optimized indexed SQL engine while enabling the zero-staleness **Watch Stream** ring-buffer fanout by default—and exposes an explicit opt-in `WithReadCache` option (with per-Kind inclusion/exclusion lists and `Factory.Invalidate` hooks).
 
 ## Considered Options
 
-- **单进程 SQLite 默认对全部 Kind 开启内存 Read Cache**：开箱即可把所有 `Get`/`List` 压至微秒级，但 `archer` 生产路径（`channelreceipts` 原地 gzip 归档与物理清理、`resourceevents` 物理清理）及多个单元测试会直接通过 `Factory.SQLDB` 执行 `UPDATE`/`DELETE`，绕过 `arkin` 写路径，必然导致内存缓存返回脏数据或已删除的幽灵对象。
-- **通过 SQLite Trigger / Hook 自动拦截外部 SQL 写入并失效缓存**：纯 Go 驱动（`glebarez/sqlite` / `modernc.org/sqlite`）下维护表级触发器或 SQL 代理层会侵入原表 DDL、增加写路径延迟与排障复杂度，且无法覆盖所有跨连接与测试篡改模式。
-- **默认零脏读直读 + 增量按 Kind 开启 Read Cache（已采纳）**：Day-1 零代码接入即可获得索引重构、专用 `get`、零空闲轮询和 Watch 扇出等安全红利；接入方只需 1 行配置排除直连 SQL 写入的表（或在直连写后调用 `Invalidate`），即可为其余 50+ 个 Kind 释放 100×–200× 的内存读吞吐。
+- **Enable in-memory Read Cache globally by default on single-process SQLite**: Delivers sub-microsecond `Get`/`List` out of the box, but `archer` production paths (`channelreceipts` in-place gzip archival and physical retention purges, `resourceevents` physical purges) and multiple unit tests execute `UPDATE`/`DELETE` directly on `Factory.SQLDB`, bypassing `arkin` writes and causing stale or ghost cache reads.
+- **Attach SQLite triggers or SQL interception hooks to detect external writes automatically**: Under pure-Go SQLite (`glebarez/sqlite` / `modernc.org/sqlite`), table-level trigger DDL or wrapper drivers intrude on table definitions, add write latency and debugging complexity, and still miss edge-case cross-connection or test mutations.
+- **Safe direct-SQL default + opt-in per-Kind Read Cache (chosen)**: Day-1 zero-code adoption receives full indexed SQL, dedicated `get`, zero idle polling, WAL reader pool, Direct Loopback, and Watch fanout with zero staleness risk; callers opt into `WithReadCache` (excluding direct-SQL-mutated Kinds or calling `Factory.Invalidate`) to unlock 100×–200× hot-read throughput.
 
 ## Consequences
 
-- 零代码替换 `kinm` 时绝对不会因为外部直连 SQL 产生缓存一致性 Bug。
-- 开启 `Read Cache` 仅适用于单进程拓扑或明确受控的写入路径；历史精确版本查询（指定 `Revision Number` 的 `List`）始终回源存储层，确保版本视图语义严格正确。
+- Replacing `kinm` with zero business-code edits can never introduce cache staleness from external direct-SQL mutations.
+- **Read Cache** applies to single-process or explicitly controlled write topologies; historical point-in-time `List` queries specifying a **Revision Number** always bypass the cache and hit storage directly for strict version accuracy and `410 Gone` semantics.
