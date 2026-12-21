@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](0001-three-layer-kinm-compatibility.md) | [简体中文](../zh-CN/adr/0001-three-layer-kinm-compatibility.md)
+**English** | [简体中文](../zh-CN/adr/0001-three-layer-kinm-compatibility.md)
 
 # Three-Layer Zero-Breaking `kinm` Compatibility
 

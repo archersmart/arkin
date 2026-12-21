@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](0002-opt-in-read-cache-for-direct-sql-safety.md) | [简体中文](../zh-CN/adr/0002-opt-in-read-cache-for-direct-sql-safety.md)
+**English** | [简体中文](../zh-CN/adr/0002-opt-in-read-cache-for-direct-sql-safety.md)
 
 # Opt-In Read Cache for Direct-SQL Safety
 

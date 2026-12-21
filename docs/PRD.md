@@ -1,4 +1,4 @@
-[English](PRD.md) | [简体中文](zh-CN/PRD.md)
+**English** | [简体中文](zh-CN/PRD.md)
 
 # Arkin Product Requirements Document (PRD)
 

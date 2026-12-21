@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](0003-direct-loopback-via-wrap-transport.md) | [简体中文](../zh-CN/adr/0003-direct-loopback-via-wrap-transport.md)
+**English** | [简体中文](../zh-CN/adr/0003-direct-loopback-via-wrap-transport.md)
 
 # Direct Loopback by Default via `WrapTransport`
 

@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](../../adr/0001-three-layer-kinm-compatibility.md) | [简体中文](0001-three-layer-kinm-compatibility.md)
+[English](../../adr/0001-three-layer-kinm-compatibility.md) | **简体中文**
 
 # 三层零破坏兼容契约（Three-Layer `kinm` Compatibility）
 

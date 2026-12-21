@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](../../adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md) | [简体中文](0004-sqlite-writer-reuse-and-wal-reader-pool.md)
+[English](../../adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md) | **简体中文**
 
 # SQLite Writer 复用 `Factory.SQLDB` 与文件型 WAL 独立只读连接池
 

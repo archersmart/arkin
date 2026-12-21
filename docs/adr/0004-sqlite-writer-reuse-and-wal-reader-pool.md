@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](0004-sqlite-writer-reuse-and-wal-reader-pool.md) | [简体中文](../zh-CN/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md)
+**English** | [简体中文](../zh-CN/adr/0004-sqlite-writer-reuse-and-wal-reader-pool.md)
 
 # SQLite Writer Reuse of `Factory.SQLDB` and Independent WAL Reader Pool
 

@@ -1,4 +1,4 @@
-[English](GLOSSARY.md) | [简体中文](GLOSSARY.zh-CN.md)
+**English** | [简体中文](GLOSSARY.zh-CN.md)
 
 # Arkin
 

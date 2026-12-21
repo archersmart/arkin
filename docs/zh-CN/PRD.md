@@ -1,4 +1,4 @@
-[English](../PRD.md) | [简体中文](PRD.md)
+[English](../PRD.md) | **简体中文**
 
 # Arkin 产品需求文档（PRD）
 

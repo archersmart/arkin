@@ -2,7 +2,7 @@
 status: accepted
 ---
 
-[English](../../adr/0003-direct-loopback-via-wrap-transport.md) | [简体中文](0003-direct-loopback-via-wrap-transport.md)
+[English](../../adr/0003-direct-loopback-via-wrap-transport.md) | **简体中文**
 
 # 通过 `WrapTransport` 默认启用进程内直连（Direct Loopback via `WrapTransport`）
 
