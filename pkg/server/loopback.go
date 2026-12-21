@@ -37,8 +37,14 @@ func (t *directLoopbackTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if isUpgradeRequest(req) && t.fallback != nil {
 		return t.fallback.RoundTrip(req)
 	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 
-	handlerCtx, cancelHandler := context.WithCancel(req.Context())
+	// Isolate server handler context values from caller context values to match
+	// real HTTP boundary semantics, while propagating cancellation and deadlines.
+	handlerCtx, cancelHandler := context.WithCancel(context.Background())
+	stopClientCancel := context.AfterFunc(req.Context(), cancelHandler)
 	serverReq := prepareLoopbackRequest(req, handlerCtx)
 
 	pr, pw := io.Pipe()
@@ -47,12 +53,16 @@ func (t *directLoopbackTransport) RoundTrip(req *http.Request) (*http.Response, 
 	stopAfter := context.AfterFunc(handlerCtx, func() {
 		_ = pw.CloseWithError(handlerCtx.Err())
 	})
+	cleanup := func() {
+		stopClientCancel()
+		stopAfter()
+	}
 
 	rw := newPipeResponseWriter(handlerCtx, pw)
 
 	go func() {
 		defer func() {
-			stopAfter()
+			cleanup()
 			if r := recover(); r != nil {
 				rw.abort(fmt.Errorf("panic in direct loopback handler: %v", r))
 				return
@@ -68,7 +78,7 @@ func (t *directLoopbackTransport) RoundTrip(req *http.Request) (*http.Response, 
 	select {
 	case <-rw.headerReady:
 		if rw.abortErr != nil {
-			stopAfter()
+			cleanup()
 			cancelHandler()
 			_ = pr.Close()
 			return nil, rw.abortErr
@@ -80,13 +90,13 @@ func (t *directLoopbackTransport) RoundTrip(req *http.Request) (*http.Response, 
 			ProtoMajor:    1,
 			ProtoMinor:    1,
 			Header:        rw.respHeader,
-			Body:          &loopbackResponseBody{pr: pr, stopAfter: stopAfter, cancel: cancelHandler},
+			Body:          &loopbackResponseBody{pr: pr, cleanup: cleanup, cancel: cancelHandler},
 			ContentLength: parseContentLength(rw.respHeader),
 			Request:       req,
 		}
 		return resp, nil
 	case <-req.Context().Done():
-		stopAfter()
+		cleanup()
 		cancelHandler()
 		_ = pr.CloseWithError(req.Context().Err())
 		return nil, req.Context().Err()
@@ -255,7 +265,7 @@ func (w *pipeResponseWriter) abort(err error) {
 
 type loopbackResponseBody struct {
 	pr        *io.PipeReader
-	stopAfter func() bool
+	cleanup   func()
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 }
@@ -267,7 +277,7 @@ func (b *loopbackResponseBody) Read(p []byte) (int, error) {
 func (b *loopbackResponseBody) Close() error {
 	var err error
 	b.closeOnce.Do(func() {
-		b.stopAfter()
+		b.cleanup()
 		b.cancel()
 		err = b.pr.Close()
 	})

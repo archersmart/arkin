@@ -467,3 +467,23 @@ func TestDirectLoopbackTransportCancellationAndUnconsumedBodyNoLeak(t *testing.T
 		}
 	})
 }
+
+func TestDirectLoopbackIsolatesCallerContextValues(t *testing.T) {
+	type callerCtxKey struct{}
+
+	var sawValue any
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawValue = r.Context().Value(callerCtxKey{})
+		w.WriteHeader(http.StatusOK)
+	})
+
+	rt := wrapDirectLoopback(handler, nil)(http.DefaultTransport)
+	ctx := context.WithValue(context.Background(), callerCtxKey{}, "secret-admission-lock")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://127.0.0.1:6443/check", nil)
+	require.NoError(t, err)
+
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Nil(t, sawValue, "Direct Loopback must not leak caller context values across the HTTP boundary")
+}
