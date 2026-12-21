@@ -2,44 +2,55 @@ package strategy
 
 import "github.com/archersmart/arkin/pkg/types"
 
-type ScoperAdapter struct {
-	strategy        Newer
+type cachedScoper struct {
 	namespaceScoped bool
-	scopedCached    bool
+	cached          bool
+}
+
+func newCachedScoper(strategy any) cachedScoper {
+	if strategy == nil {
+		return cachedScoper{}
+	}
+	return cachedScoper{
+		namespaceScoped: resolveNamespaceScoped(strategy),
+		cached:          true,
+	}
+}
+
+func (c cachedScoper) namespaceScopedFor(strategy any) bool {
+	if c.cached {
+		return c.namespaceScoped
+	}
+	return resolveNamespaceScoped(strategy)
+}
+
+type ScoperAdapter struct {
+	strategy Newer
+	scoper   cachedScoper
 }
 
 func NewScoper(strategy Newer) *ScoperAdapter {
-	adapter := &ScoperAdapter{
+	return &ScoperAdapter{
 		strategy: strategy,
+		scoper:   newCachedScoper(strategy),
 	}
-	if strategy != nil {
-		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
-		adapter.scopedCached = true
-	}
-	return adapter
 }
 
 func (s *ScoperAdapter) NamespaceScoped() bool {
 	if s == nil {
 		return true
 	}
-	if s.scopedCached {
-		return s.namespaceScoped
-	}
-	if s.strategy != nil {
-		return resolveNamespaceScoped(s.strategy)
-	}
-	return true
+	return s.scoper.namespaceScopedFor(s.strategy)
 }
 
 func resolveNamespaceScoped(strategy any) bool {
 	if strategy == nil {
 		return true
 	}
-	if o, ok := strategy.(types.NamespaceScoper); ok {
+	if o, ok := lookupHook[types.NamespaceScoper](strategy); ok {
 		return o.NamespaceScoped()
 	}
-	if n, ok := strategy.(Newer); ok {
+	if n, ok := lookupHook[Newer](strategy); ok {
 		if o, ok := n.New().(types.NamespaceScoper); ok {
 			return o.NamespaceScoped()
 		}

@@ -549,7 +549,7 @@ func TestWatchAllowWatchBookmarksEmitsTypedBookmarkEvents(t *testing.T) {
 func countCompactionGoroutines() int {
 	buf := make([]byte, 1<<20)
 	n := goruntime.Stack(buf, true)
-	return strings.Count(string(buf[:n]), "newDBStrategy.func1")
+	return strings.Count(string(buf[:n]), "(*compactor).run")
 }
 
 func TestNewStrategyCancelsCompactionOnContextDone(t *testing.T) {
@@ -588,22 +588,16 @@ func TestWatchAlreadyCancelledContextExitsCleanly(t *testing.T) {
 	cancelledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	ch := make(chan watch.Event, watchChanBufferSize)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.engine.streamWatch(cancelledCtx, "", storage.ListOptions{}, 0, func(func(record, error) bool) {}, ch)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("streamWatch did not exit promptly on already-cancelled context")
-	}
+	ch := s.engine.watch.Subscribe(cancelledCtx, "", storage.ListOptions{}, 0, func(func(record, error) bool) {})
 
 	var events []watch.Event
-	for ev := range ch {
-		events = append(events, ev)
+	select {
+	case ev, ok := <-ch:
+		if ok {
+			events = append(events, ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watch did not exit promptly on already-cancelled context")
 	}
 	assert.Empty(t, events, "already-cancelled watch must not emit spurious events or errors")
 	assert.Equal(t, int64(0), rec.Snapshot().WatchDBFallbacks, "already-cancelled watch must not trigger DB fallback")

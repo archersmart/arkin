@@ -14,7 +14,6 @@ import (
 	dberrors "github.com/archersmart/arkin/pkg/db/errors"
 	"github.com/archersmart/arkin/pkg/db/statements"
 	"github.com/archersmart/arkin/pkg/types"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -64,25 +63,14 @@ type tableEngine struct {
 	db              db
 	objTemplate     types.Object
 	objListTemplate types.ObjectList
-	ring            *watchRing
+	watch           *watchHub
 	cache           *readCache
 	retention       *retentionState
 	metrics         MetricsRecorder
 
-	broadcastLock sync.Mutex
-	broadcast     chan struct{}
-
-	writeMu sync.Mutex
-	syncMu  sync.Mutex
-	dirty   atomic.Int32
-
-	listener   *Listener
-	unregister func()
-
-	peerSyncCh chan struct{}
-	peerCancel context.CancelFunc
-	peerDone   chan struct{}
-	stopOnce   sync.Once
+	writeMu  sync.Mutex
+	dirty    atomic.Int32
+	listener *Listener
 
 	refCount int
 	closed   bool
@@ -145,25 +133,33 @@ func newTableEngine(ctx context.Context, cfg tableEngineConfig) (*tableEngine, e
 		db:              newDB,
 		objTemplate:     cfg.objTemplate,
 		objListTemplate: cfg.objListTemplate,
-		ring:            newWatchRing(cfg.ringSize),
 		cache:           rc,
 		retention:       retState,
 		metrics:         cfg.metrics,
-		broadcast:       make(chan struct{}),
 		listener:        cfg.listener,
 	}
 
-	if cfg.listener != nil {
-		peerCtx, peerCancel := context.WithCancel(context.Background())
-		te.peerSyncCh = make(chan struct{}, 1)
-		te.peerCancel = peerCancel
-		te.peerDone = make(chan struct{})
-		go te.runPeerSync(peerCtx)
-
-		// A peer notification wakes a single per-table loader that populates the
-		// ring buffer once and fans out to all local watches.
-		te.unregister = cfg.listener.Register(cfg.tableName, te.triggerPeerSync)
-	}
+	te.watch = newWatchHub(watchHubConfig{
+		tableName: cfg.tableName,
+		capacity:  cfg.ringSize,
+		newObj:    te.New,
+		decodeRecord: func(rec record) (watch.Event, error) {
+			return decodeRecordEvent(te.New(), rec)
+		},
+		loadAfter: func(loadCtx context.Context, since int64) (tableMeta, []record, error) {
+			return te.db.list(loadCtx, nil, nil, since, true, 0, 0, nil)
+		},
+		getTableMeta: te.db.getTableMeta,
+		newFallbackLister: func(listCtx context.Context, namespace string, opts storage.ListOptions) (string, iter.Seq2[record, error], error) {
+			return newLister(listCtx, &te.db, namespace, opts, true)
+		},
+		onPeerSyncInvalidate: te.InvalidateCache,
+		onPeerSyncApplied:    te.markDirty,
+		onFanout:             te.incWatchFanoutEvent,
+		onDBFallback:         te.incWatchDBFallback,
+		pollDelay:            te.WatchPollDelay,
+		listener:             cfg.listener,
+	})
 
 	return te, nil
 }
@@ -182,134 +178,18 @@ func (te *tableEngine) NewList() types.ObjectList {
 }
 
 func (te *tableEngine) Close() {
-	te.stopPeerSync()
+	te.watch.Close()
 	te.db.closeStmts()
 }
 
-func (te *tableEngine) decodeRecord(rec record) (watch.Event, error) {
-	return decodeRecordEvent(te.New(), rec)
-}
-
-func (te *tableEngine) triggerPeerSync() {
-	if te.peerSyncCh == nil {
-		te.broadcastChange()
-		return
-	}
-	select {
-	case te.peerSyncCh <- struct{}{}:
-	default:
-	}
-}
-
-func (te *tableEngine) runPeerSync(ctx context.Context) {
-	defer close(te.peerDone)
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-te.peerSyncCh:
-			te.syncFromDB(ctx)
-		}
-	}
-}
-
-func (te *tableEngine) stopPeerSync() {
-	te.stopOnce.Do(func() {
-		if te.unregister != nil {
-			te.unregister()
-		}
-		if te.peerCancel != nil {
-			te.peerCancel()
-			<-te.peerDone
-		}
-	})
-}
-
-// syncFromDB performs a single per-table listafter query to pull peer-written
-// revisions into the table's ring buffer, then wakes all local watchers.
-func (te *tableEngine) syncFromDB(ctx context.Context) {
-	te.syncMu.Lock()
-	defer te.syncMu.Unlock()
-
-	if ctx.Err() != nil {
-		return
-	}
-
-	since, initialized := te.ring.HeadRev()
-	if !initialized {
-		te.broadcastChange()
-		return
-	}
-
-	meta, records, err := te.db.list(ctx, nil, nil, since, true, 0, 0, nil)
-	if err != nil {
-		if apierrors.IsResourceExpired(err) {
-			te.InvalidateCache()
-			if latestMeta, metaErr := te.db.getTableMeta(ctx); metaErr == nil {
-				te.ring.Reset(latestMeta.ListID)
-			} else {
-				te.ring.Reset(meta.ListID)
-			}
-		}
-		te.broadcastChange()
-		return
-	}
-
-	if len(records) == 0 {
-		if meta.ListID > since {
-			te.InvalidateCache()
-			te.ring.PushSynced(since, nil, meta.ListID)
-		}
-		te.broadcastChange()
-		return
-	}
-
-	entries := make([]ringEntry, 0, len(records))
-	for _, rec := range records {
-		ev, decErr := te.decodeRecord(rec)
-		if decErr != nil {
-			// Reset ring so watchers fall back to DB and observe the error directly.
-			te.InvalidateCache()
-			te.ring.Reset(meta.ListID)
-			te.broadcastChange()
-			return
-		}
-		entries = append(entries, ringEntry{
-			rev:       rec.id,
-			namespace: rec.namespace,
-			name:      rec.name,
-			event:     ev,
-		})
-	}
-
+func (te *tableEngine) Refresh(ctx context.Context) {
 	te.InvalidateCache()
-	te.ring.PushSynced(since, entries, meta.ListID)
-	te.markDirty()
-	te.broadcastChange()
+	te.watch.syncFromDB(ctx)
 }
 
 func (te *tableEngine) publish(rev int64, namespace, name string, ev watch.Event) {
-	te.ring.Push(ringEntry{
-		rev:       rev,
-		namespace: namespace,
-		name:      name,
-		event:     ev,
-	})
+	te.watch.Publish(rev, namespace, name, ev)
 	te.markDirty()
-	te.broadcastChange()
-}
-
-func (te *tableEngine) broadcastChange() {
-	te.broadcastLock.Lock()
-	close(te.broadcast)
-	te.broadcast = make(chan struct{})
-	te.broadcastLock.Unlock()
-}
-
-func (te *tableEngine) waitChange() <-chan struct{} {
-	te.broadcastLock.Lock()
-	defer te.broadcastLock.Unlock()
-	return te.broadcast
 }
 
 func (te *tableEngine) markDirty() {
@@ -867,150 +747,5 @@ func (te *tableEngine) Watch(ctx context.Context, namespace string, opts storage
 		return nil, err
 	}
 
-	te.ring.Seed(cursor)
-
-	ch := make(chan watch.Event, watchChanBufferSize)
-	go te.streamWatch(ctx, namespace, opts, cursor, lister, ch)
-	return ch, nil
-}
-
-func (te *tableEngine) waitForWatchWakeup(ctx context.Context, ch chan<- watch.Event, cursor int64, changed <-chan struct{}, bookmarks <-chan time.Time) (ok bool, polled bool) {
-	var pollC <-chan time.Time
-	if delay := te.WatchPollDelay(); delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		pollC = timer.C
-	}
-
-	select {
-	case <-ctx.Done():
-		return false, false
-	case <-bookmarks:
-		bookmarkObj := te.New()
-		bookmarkObj.SetResourceVersion(strconv.FormatInt(cursor, 10))
-		return sendWatchEvent(ctx, ch, watch.Event{
-			Type:   watch.Bookmark,
-			Object: bookmarkObj,
-		}), false
-	case <-changed:
-		return true, false
-	case <-pollC:
-		return true, true
-	}
-}
-
-func (te *tableEngine) drainWatchLister(ctx context.Context, lister iter.Seq2[record, error], opts storage.ListOptions, ch chan<- watch.Event) bool {
-	for rec, err := range lister {
-		if err != nil {
-			sendWatchEvent(ctx, ch, toWatchEventError(err))
-			return false
-		}
-		event, err := te.decodeRecord(rec)
-		if err != nil {
-			sendWatchEvent(ctx, ch, toWatchEventError(err))
-			return false
-		}
-		if ok, err := opts.Predicate.Matches(event.Object); err != nil {
-			sendWatchEvent(ctx, ch, toWatchEventError(err))
-			return false
-		} else if ok {
-			if !sendWatchEvent(ctx, ch, event) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func (te *tableEngine) streamWatch(ctx context.Context, namespace string, opts storage.ListOptions, cursor int64, initialLister iter.Seq2[record, error], ch chan watch.Event) {
-	defer close(ch)
-
-	var bookmarks <-chan time.Time
-	if opts.ProgressNotify || opts.Predicate.AllowWatchBookmarks {
-		ticker := time.NewTicker(watchBookmarkInterval)
-		defer ticker.Stop()
-		bookmarks = ticker.C
-	}
-
-	if !te.drainWatchLister(ctx, initialLister, opts, ch) {
-		return
-	}
-
-	forceDBSync := false
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-
-		changed := te.waitChange()
-
-		if !forceDBSync {
-			entries, headRev, ok := te.ring.ReadAfter(cursor)
-			if ok {
-				for _, entry := range entries {
-					if namespace != "" && entry.namespace != namespace {
-						continue
-					}
-					match, err := opts.Predicate.Matches(entry.event.Object)
-					if err != nil {
-						sendWatchEvent(ctx, ch, toWatchEventError(err))
-						return
-					}
-					if !match {
-						continue
-					}
-					ev := watch.Event{
-						Type:   entry.event.Type,
-						Object: entry.event.Object.DeepCopyObject(),
-					}
-					if !sendWatchEvent(ctx, ch, ev) {
-						return
-					}
-					te.incWatchFanoutEvent(1)
-				}
-				cursor = headRev
-				if len(entries) > 0 {
-					continue
-				}
-				okWake, polled := te.waitForWatchWakeup(ctx, ch, cursor, changed, bookmarks)
-				if !okWake {
-					return
-				}
-				if polled {
-					te.syncFromDB(ctx)
-				}
-				continue
-			}
-		}
-		forceDBSync = false
-
-		te.incWatchDBFallback()
-		opts.ResourceVersion = strconv.FormatInt(cursor, 10)
-		newResourceVersion, dbLister, err := newLister(ctx, &te.db, namespace, opts, true)
-		if err != nil {
-			sendWatchEvent(ctx, ch, toWatchEventError(err))
-			return
-		}
-		newCursor, err := strconv.ParseInt(newResourceVersion, 10, 64)
-		if err != nil {
-			sendWatchEvent(ctx, ch, toWatchEventError(err))
-			return
-		}
-
-		if !te.drainWatchLister(ctx, dbLister, opts, ch) {
-			return
-		}
-
-		if newCursor == cursor {
-			okWake, polled := te.waitForWatchWakeup(ctx, ch, cursor, changed, bookmarks)
-			if !okWake {
-				return
-			}
-			if polled {
-				forceDBSync = true
-			}
-		}
-
-		cursor = newCursor
-	}
+	return te.watch.Subscribe(ctx, namespace, opts, cursor, lister), nil
 }

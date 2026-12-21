@@ -21,7 +21,6 @@ import (
 	utilwait "k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
-	"k8s.io/klog/v2"
 )
 
 const (
@@ -137,6 +136,7 @@ func newDBStrategy(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 		return nil, err
 	}
 
+	d := dialectFor(postgres)
 	engine, err := newTableEngine(ctx, tableEngineConfig{
 		sqlDB:           sqlDB,
 		readSQLDB:       readSQLDB,
@@ -147,7 +147,7 @@ func newDBStrategy(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 		fieldNames:      fieldNames,
 		indexFields:     indexFields,
 		clusterScoped:   !namespaceScoped,
-		dialect:         dialectFor(postgres),
+		dialect:         d,
 		listener:        listener,
 		ringSize:        defaultWatchRingSize,
 		compactionReady: compactionReady,
@@ -156,30 +156,13 @@ func newDBStrategy(ctx context.Context, sqlDB, readSQLDB *sql.DB, gvk schema.Gro
 		return nil, err
 	}
 
-	compactCtx, cancel := context.WithCancel(ctx)
-	go func() {
-		timer := time.NewTimer(initialCompactionDelay())
-		defer timer.Stop()
-
-		for {
-			select {
-			case <-compactCtx.Done():
-				return
-			case <-timer.C:
-				if count, err := engine.db.compact(compactCtx); err != nil {
-					if compactCtx.Err() == nil {
-						klog.Errorf("failed to compact %q: %v", tableName, err)
-					}
-				} else if count > 0 {
-					klog.Infof("compacted %q: %d revisions", tableName, count)
-				}
-				timer.Reset(compactionInterval)
-			}
-		}
-	}()
+	comp := newCompactor(d, compactionInterval)
+	comp.firstDelay = initialCompactionDelay()
+	comp.Register(engine)
+	comp.StartWithContext(ctx)
 
 	return newStrategyHandle(engine, scheme, func() {
-		cancel()
+		comp.Close()
 		engine.Close()
 	}), nil
 }

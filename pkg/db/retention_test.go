@@ -608,8 +608,7 @@ func TestRetentionPostgresAcquiresTableLockBeforeDeleteAndWatermark(t *testing.T
 			stmt:      statements.New("events", nil, true),
 			dialect:   postgresDialectInstance,
 		},
-		ring:      newWatchRing(16),
-		broadcast: make(chan struct{}),
+		watch:     newWatchHub(watchHubConfig{capacity: 16}),
 		retention: rs,
 	}
 

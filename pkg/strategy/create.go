@@ -55,17 +55,13 @@ func NewCreate(schema *runtime.Scheme, strategy Creater) *CreateAdapter {
 			generateNameCollisionRetryLimit = limit
 		}
 	}
-	adapter := &CreateAdapter{
+	return &CreateAdapter{
 		NameGenerator:          names.SimpleNameGenerator,
 		Scheme:                 schema,
 		strategy:               strategy,
 		generateNameRetryLimit: generateNameCollisionRetryLimit,
+		scoper:                 newCachedScoper(strategy),
 	}
-	if strategy != nil {
-		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
-		adapter.scopedCached = true
-	}
-	return adapter
 }
 
 type CreateAdapter struct {
@@ -77,8 +73,7 @@ type CreateAdapter struct {
 	NameValidator          NameValidator
 	PrepareForCreater      PrepareForCreator
 	generateNameRetryLimit int
-	namespaceScoped        bool
-	scopedCached           bool
+	scoper                 cachedScoper
 }
 
 func (a *CreateAdapter) New() runtime.Object {
@@ -146,7 +141,7 @@ func (a *CreateAdapter) Create(ctx context.Context, obj runtime.Object, createVa
 func (a *CreateAdapter) PrepareForCreate(ctx context.Context, obj runtime.Object) {
 	if a.PrepareForCreater != nil {
 		a.PrepareForCreater.PrepareForCreate(ctx, obj)
-	} else if o, ok := a.strategy.(PrepareForCreator); ok {
+	} else if o, ok := lookupHook[PrepareForCreator](a.strategy); ok {
 		o.PrepareForCreate(ctx, obj)
 	}
 }
@@ -164,7 +159,7 @@ func checkNamespace(nsed bool, obj runtime.Object) *field.Error {
 func (a *CreateAdapter) Validate(ctx context.Context, obj runtime.Object) (result field.ErrorList) {
 	if a.NameValidator != nil {
 		result = append(result, a.NameValidator.ValidateName(ctx, obj)...)
-	} else if o, ok := a.strategy.(NameValidator); ok {
+	} else if o, ok := lookupHook[NameValidator](a.strategy); ok {
 		result = append(result, o.ValidateName(ctx, obj)...)
 	} else {
 		result = append(result, validator.ValidDNSSubdomain.ValidateName(ctx, obj)...)
@@ -174,7 +169,7 @@ func (a *CreateAdapter) Validate(ctx context.Context, obj runtime.Object) (resul
 	}
 	if a.Validator != nil {
 		result = append(result, a.Validator.Validate(ctx, obj)...)
-	} else if o, ok := a.strategy.(Validator); ok {
+	} else if o, ok := lookupHook[Validator](a.strategy); ok {
 		result = append(result, o.Validate(ctx, obj)...)
 	}
 	return
@@ -184,7 +179,7 @@ func (a *CreateAdapter) WarningsOnCreate(ctx context.Context, obj runtime.Object
 	if a.Warner != nil {
 		return a.Warner.WarningsOnCreate(ctx, obj)
 	}
-	if o, ok := a.strategy.(WarningsOnCreator); ok {
+	if o, ok := lookupHook[WarningsOnCreator](a.strategy); ok {
 		return o.WarningsOnCreate(ctx, obj)
 	}
 	return nil
@@ -197,8 +192,5 @@ func (a *CreateAdapter) NamespaceScoped() bool {
 	if a == nil {
 		return true
 	}
-	if a.scopedCached {
-		return a.namespaceScoped
-	}
-	return resolveNamespaceScoped(a.strategy)
+	return a.scoper.namespaceScopedFor(a.strategy)
 }

@@ -66,7 +66,7 @@ func (a *UpdateAdapter) AllowCreateOnUpdate() bool {
 func (a *UpdateAdapter) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
 	if a.PrepareForUpdater != nil {
 		a.PrepareForUpdater.PrepareForUpdate(ctx, obj, old)
-	} else if o, ok := a.strategy.(PrepareForUpdater); ok {
+	} else if o, ok := lookupHook[PrepareForUpdater](a.strategy); ok {
 		o.PrepareForUpdate(ctx, obj, old)
 	}
 }
@@ -77,7 +77,7 @@ func (a *UpdateAdapter) ValidateUpdate(ctx context.Context, obj, old runtime.Obj
 	}
 	if a.ValidateUpdater != nil {
 		result = append(result, a.ValidateUpdater.ValidateUpdate(ctx, obj, old)...)
-	} else if o, ok := a.strategy.(ValidateUpdater); ok {
+	} else if o, ok := lookupHook[ValidateUpdater](a.strategy); ok {
 		result = append(result, o.ValidateUpdate(ctx, obj, old)...)
 	}
 	return
@@ -87,7 +87,7 @@ func (a *UpdateAdapter) WarningsOnUpdate(ctx context.Context, obj, old runtime.O
 	if a.WarningsOnUpdater != nil {
 		return a.WarningsOnUpdater.WarningsOnUpdate(ctx, obj, old)
 	}
-	if o, ok := a.strategy.(WarningsOnUpdater); ok {
+	if o, ok := lookupHook[WarningsOnUpdater](a.strategy); ok {
 		return o.WarningsOnUpdate(ctx, obj, old)
 	}
 	return nil
@@ -108,6 +108,17 @@ func (a *UpdateAdapter) update(ctx context.Context, status bool, name string, ob
 		doCreate = true
 	} else if err != nil {
 		return nil, false, err
+	}
+
+	// Snapshot persisted state before UpdatedObject when strict /status isolation
+	// is active, because UpdatedObjectInfo may mutate existing in place.
+	var strictProvider strictStatusProvider
+	var preservedExisting types.Object
+	if status && !doCreate {
+		if sp, ok := lookupHook[strictStatusProvider](a.strategy); ok {
+			strictProvider = sp
+			preservedExisting = existing.DeepCopyObject().(types.Object)
+		}
 	}
 
 	// Given the existing object, get the new object
@@ -167,6 +178,10 @@ func (a *UpdateAdapter) update(ctx context.Context, status bool, name string, ob
 	}
 
 	if status {
+		if strictProvider != nil {
+			newObj, err := strictProvider.updateStatusWithExisting(ctx, preservedExisting, obj.(types.Object))
+			return newObj, false, err
+		}
 		newObj, err := a.strategy.(StatusUpdater).UpdateStatus(ctx, obj.(types.Object))
 		return newObj, false, err
 	}

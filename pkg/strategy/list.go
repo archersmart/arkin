@@ -31,32 +31,20 @@ type Lister interface {
 
 type ListAdapter struct {
 	*TableAdapter
-	strategy        Lister
-	namespaceScoped bool
-	scopedCached    bool
+	strategy Lister
+	scoper   cachedScoper
 }
 
 func NewList(strategy Lister) *ListAdapter {
-	adapter := &ListAdapter{
+	return &ListAdapter{
 		TableAdapter: NewTable(strategy),
 		strategy:     strategy,
+		scoper:       newCachedScoper(strategy),
 	}
-	if strategy != nil {
-		adapter.namespaceScoped = resolveNamespaceScoped(strategy)
-		adapter.scopedCached = true
-	}
-	return adapter
 }
 
 func (l *ListAdapter) List(ctx context.Context, options *metainternalversion.ListOptions) (runtime.Object, error) {
-	label := labels.Everything()
-	if options != nil && options.LabelSelector != nil {
-		label = options.LabelSelector
-	}
-	field := fields.Everything()
-	if options != nil && options.FieldSelector != nil {
-		field = options.FieldSelector
-	}
+	label, field := selectorsFromListOptions(options)
 	out, err := l.ListPredicate(ctx, l.predicate(label, field), options)
 	if err != nil {
 		return nil, err
@@ -68,23 +56,11 @@ func (l *ListAdapter) NamespaceScoped() bool {
 	if l == nil {
 		return true
 	}
-	if l.scopedCached {
-		return l.namespaceScoped
-	}
-	return resolveNamespaceScoped(l.strategy)
+	return l.scoper.namespaceScopedFor(l.strategy)
 }
 
 func (l *ListAdapter) predicate(label labels.Selector, field fields.Selector) storage.SelectionPredicate {
-	result := storage.SelectionPredicate{
-		Label: label,
-		Field: field,
-	}
-	if attr, ok := l.strategy.(GetAttr); ok {
-		result.GetAttrs = attr.GetAttr
-	} else {
-		result.GetAttrs = types.DefaultGetAttr(l)
-	}
-	return result
+	return buildSelectionPredicate(l.strategy, l, label, field)
 }
 
 // ListPredicate returns a list of all the items matching the given
@@ -103,7 +79,7 @@ func (l *ListAdapter) ListPredicate(ctx context.Context, p storage.SelectionPred
 		Predicate:            p,
 	}
 	if name, ok := p.MatchesSingle(); ok {
-		if gtl, ok := l.strategy.(GetToLister); ok {
+		if gtl, ok := lookupHook[GetToLister](l.strategy); ok {
 			return gtl.GetToList(ctx, ns, name)
 		}
 	}

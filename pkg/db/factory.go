@@ -161,8 +161,7 @@ func (f *Factory) Refresh() {
 	f.tablesMu.Unlock()
 
 	for _, te := range tables {
-		te.InvalidateCache()
-		te.syncFromDB(context.Background())
+		te.Refresh(context.Background())
 	}
 	if f.listener != nil {
 		f.listener.broadcastAll()
