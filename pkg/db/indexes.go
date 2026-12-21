@@ -316,7 +316,7 @@ func (s *Strategy) QueryByFields(ctx context.Context, opts FieldQueryOptions) (t
 		_ = tx.Rollback()
 	}()
 
-	var cursorVal any = opts.AfterValue
+	cursorVal := opts.AfterValue
 	hasCursor := opts.AfterRevision > 0
 	if hasCursor && orderCol != "id" && cursorVal == nil {
 		lookupSQL := fmt.Sprintf(`SELECT %s FROM %s WHERE id = $1`, orderCol, quotedTable)

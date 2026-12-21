@@ -358,7 +358,7 @@ func TestDirectLoopbackEnabledByDefaultCRUDWatchAndRealHTTPS(t *testing.T) {
 		BearerToken: srv.Loopback.BearerToken,
 		TLSClientConfig: k8srest.TLSClientConfig{
 			CAData:     srv.Loopback.CAData,
-			ServerName: srv.Loopback.TLSClientConfig.ServerName,
+			ServerName: srv.Loopback.ServerName,
 		},
 		ContentConfig: k8srest.ContentConfig{
 			ContentType: runtime.ContentTypeJSON,
@@ -368,7 +368,7 @@ func TestDirectLoopbackEnabledByDefaultCRUDWatchAndRealHTTPS(t *testing.T) {
 	require.NoError(t, err)
 	resp, err := extHTTP.Get(externalCfg.Host + "/healthz")
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
@@ -454,7 +454,7 @@ func TestDirectLoopbackTransportCancellationAndUnconsumedBodyNoLeak(t *testing.T
 		require.NoError(t, err)
 		resp, err := rt.RoundTrip(req)
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 
 		// Let handler block inside Write, then cancel context without reading.
 		time.Sleep(20 * time.Millisecond)

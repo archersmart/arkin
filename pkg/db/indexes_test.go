@@ -244,7 +244,7 @@ func TestQueryByFieldsLiveRowsOrderingAndKeysetPagination(t *testing.T) {
 		  AND NOT EXISTS (SELECT 1 FROM "testkind" AS newer WHERE newer.namespace = r.namespace AND newer.name = r.name AND newer.id > r.id)
 		ORDER BY r.id DESC LIMIT 2`)
 	require.NoError(t, err)
-	defer planRows.Close()
+	defer func() { _ = planRows.Close() }()
 	var planDetails []string
 	for planRows.Next() {
 		var id, parent, notused int

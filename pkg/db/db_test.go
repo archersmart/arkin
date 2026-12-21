@@ -694,14 +694,14 @@ type errRowsConnector struct {
 }
 
 func (c errRowsConnector) Connect(context.Context) (driver.Conn, error) {
-	return errRowsConn{err: c.err}, nil
+	return errRowsConn(c), nil
 }
 
 func (c errRowsConnector) Driver() driver.Driver { return nil }
 
 type errRowsConn struct{ err error }
 
-func (c errRowsConn) Prepare(string) (driver.Stmt, error) { return errRowsStmt{err: c.err}, nil }
+func (c errRowsConn) Prepare(string) (driver.Stmt, error) { return errRowsStmt(c), nil }
 func (c errRowsConn) Close() error                        { return nil }
 func (c errRowsConn) Begin() (driver.Tx, error)           { return errRowsTx{}, nil }
 func (c errRowsConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
@@ -900,7 +900,7 @@ func explainSQLitePlan(t *testing.T, sqlDB *sql.DB, query string, args ...any) s
 	t.Helper()
 	rows, err := sqlDB.Query("EXPLAIN QUERY PLAN "+query, args...)
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var lines []string
 	for rows.Next() {

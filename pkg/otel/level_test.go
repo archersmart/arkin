@@ -53,6 +53,7 @@ func TestEnabledAndStartSpan(t *testing.T) {
 
 	SetLevel(LevelBasic)
 	require.False(t, Enabled(context.Background(), LevelBasic), "no parent span context")
+	//nolint:staticcheck // SA1012: explicitly verifying nil-context defensive guard.
 	require.False(t, Enabled(nil, LevelBasic), "nil context")
 	require.True(t, Enabled(parentCtx, LevelBasic))
 	require.False(t, Enabled(parentCtx, LevelVerbose))

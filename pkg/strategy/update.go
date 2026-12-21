@@ -8,10 +8,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/endpoints/request"
-	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 )
 
@@ -102,7 +100,7 @@ func (a *UpdateAdapter) Update(ctx context.Context, name string, objInfo rest.Up
 func (a *UpdateAdapter) update(ctx context.Context, status bool, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
 	doCreate := false
 
-	ns, _ := genericapirequest.NamespaceFrom(ctx)
+	ns, _ := request.NamespaceFrom(ctx)
 	var existing runtime.Object
 	existing, err := a.strategy.Get(ctx, ns, name)
 	if apierrors.IsNotFound(err) && forceAllowCreate {
@@ -175,11 +173,4 @@ func (a *UpdateAdapter) update(ctx context.Context, status bool, name string, ob
 
 	newObj, err := a.strategy.(Updater).Update(ctx, obj.(types.Object))
 	return newObj, false, err
-}
-
-func (a *UpdateAdapter) qualifiedResourceFromContext(ctx context.Context) schema.GroupResource {
-	if info, ok := genericapirequest.RequestInfoFrom(ctx); ok {
-		return schema.GroupResource{Group: info.APIGroup, Resource: info.Resource}
-	}
-	return schema.GroupResource{}
 }

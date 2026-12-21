@@ -985,12 +985,6 @@ func (s *Strategy) toWatchEvent(rec record) (watch.Event, error) {
 	return decodeRecordEvent(s.New(), rec)
 }
 
-func (s *Strategy) broadcastChange() {
-	if s.state != nil {
-		s.state.broadcastChange()
-	}
-}
-
 func (s *Strategy) waitChange() <-chan struct{} {
 	if s.state != nil {
 		return s.state.waitChange()

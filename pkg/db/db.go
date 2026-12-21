@@ -107,10 +107,6 @@ func (d *db) closeStmts() {
 	}
 }
 
-func (d *db) getCachedStmt(query string) *sql.Stmt {
-	return d.stmts.get(query)
-}
-
 // prepareStmt returns a cached prepared statement on the writer pool.
 // It never calls PrepareContext when ctx already holds a transaction, avoiding
 // deadlocks on single-connection SQLite pools.
@@ -164,23 +160,6 @@ func (d *db) prepareStmtOn(ctx context.Context, targetDB *sql.DB, cache *stmtCac
 	cache.stmts[query] = st
 	cache.mu.Unlock()
 	return st, nil
-}
-
-func (d *db) queryPrepared(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if tc, ok := ctx.Value(txKey{}).(txContext); ok {
-		if st := tc.cache.get(query); st != nil {
-			return tc.tx.StmtContext(ctx, st).QueryContext(ctx, args...)
-		}
-		return tc.tx.QueryContext(ctx, query, args...)
-	}
-	st, err := d.prepareStmt(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	if st != nil {
-		return st.QueryContext(ctx, args...)
-	}
-	return d.sqlDB.QueryContext(ctx, query, args...)
 }
 
 func (d *db) queryPreparedRead(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -304,7 +283,7 @@ func (d *db) sqliteTableColumns(ctx context.Context, tableName string) (map[stri
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	cols := make(map[string]struct{})
 	for rows.Next() {
@@ -332,7 +311,7 @@ func (d *db) sqliteIndexColumns(ctx context.Context, indexName string) ([]string
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var cols []string
 	for rows.Next() {
@@ -560,14 +539,14 @@ func (d *db) migratePostgres(ctx context.Context, extraColumnNames, indexFields 
 		d.stmt.TableName(), fieldIdxName,
 	).Scan(&existingDef)
 
-	switch {
-	case err == sql.ErrNoRows:
+	switch err {
+	case sql.ErrNoRows:
 		if len(desiredIndexCols) > 0 {
 			if _, err = d.execContext(ctx, d.stmt.AddFieldsIndexSQL(indexFields)); err != nil {
 				return err
 			}
 		}
-	case err == nil:
+	case nil:
 		expectedSuffix := "(" + strings.Join(desiredIndexCols, ", ") + ")"
 		if len(desiredIndexCols) == 0 {
 			if _, err = d.execContext(ctx, d.stmt.DropFieldsIndexSQL()); err != nil {

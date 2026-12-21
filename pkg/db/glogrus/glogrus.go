@@ -78,7 +78,7 @@ func (l *Logger) Trace(ctx context.Context, begin time.Time, fc func() (string, 
 	l.complete()
 	elapsed := time.Since(begin)
 
-	isErr := err != nil && !(l.ignoreRecordNotFoundError && errors.Is(err, gorm.ErrRecordNotFound))
+	isErr := err != nil && (!l.ignoreRecordNotFoundError || !errors.Is(err, gorm.ErrRecordNotFound))
 	isSlow := l.slowThreshold != 0 && elapsed > l.slowThreshold
 	if !isErr && !isSlow && !l.logger.IsLevelEnabled(logrus.TraceLevel) {
 		return

@@ -112,7 +112,7 @@ func TestServerDefaultCertIsECDSAP256AndRespectsCertDirectory(t *testing.T) {
 		ServerName: "127.0.0.1",
 	})
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	certs := conn.ConnectionState().PeerCertificates
 	require.NotEmpty(t, certs)
@@ -160,7 +160,7 @@ func TestServerDisableOpenAPIV2(t *testing.T) {
 		require.NoError(t, err)
 		resp, err := httpClient.Get(srv.Loopback.Host + "/openapi/v2")
 		require.NoError(t, err)
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 	})
 
@@ -181,12 +181,12 @@ func TestServerDisableOpenAPIV2(t *testing.T) {
 
 		respV2, err := httpClient.Get(srv.Loopback.Host + "/openapi/v2")
 		require.NoError(t, err)
-		defer respV2.Body.Close()
+		defer func() { _ = respV2.Body.Close() }()
 		require.Equal(t, http.StatusNotFound, respV2.StatusCode)
 
 		respV3, err := httpClient.Get(srv.Loopback.Host + "/openapi/v3")
 		require.NoError(t, err)
-		defer respV3.Body.Close()
+		defer func() { _ = respV3.Body.Close() }()
 		require.Equal(t, http.StatusOK, respV3.StatusCode)
 	})
 }

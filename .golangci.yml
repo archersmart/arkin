@@ -1,0 +1,25 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - misspell
+  settings:
+    misspell:
+      ignore-rules:
+        - creater
+        - strat
+  exclusions:
+    rules:
+      # Test driver stubs wrap database/sql/driver.Conn and driver.Stmt legacy methods.
+      - path: _test\.go
+        linters:
+          - staticcheck
+        text: "SA1019:"
+      # Kubernetes DeepCopy / DeepCopyInto methods explicitly reference embedded ObjectMeta/ListMeta.
+      - linters:
+          - staticcheck
+        text: 'QF1008: could remove embedded field "(ObjectMeta|ListMeta)"'
