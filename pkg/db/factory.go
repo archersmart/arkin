@@ -295,10 +295,54 @@ func (f *Factory) Refresh() {
 	f.tablesMu.Unlock()
 
 	for _, ts := range tables {
+		ts.invalidateCache()
 		ts.syncFromDB(context.Background())
 	}
 	if f.listener != nil {
 		f.listener.broadcastAll()
+	}
+}
+
+// Invalidate clears the in-memory Read Cache for the specified Kind or table
+// name (case-insensitive) so the next read reloads cleanly from the database.
+// Call this after mutating a cached table directly via Factory.SQLDB.
+func (f *Factory) Invalidate(kind string) {
+	norm := normalizeKindName(kind)
+	if norm == "" {
+		return
+	}
+
+	f.tablesMu.Lock()
+	var targets []*tableState
+	for _, ts := range f.tables {
+		if ts.closed {
+			continue
+		}
+		if normalizeKindName(ts.tableName) == norm || normalizeKindName(ts.gvkKind) == norm {
+			targets = append(targets, ts)
+		}
+	}
+	f.tablesMu.Unlock()
+
+	for _, ts := range targets {
+		ts.invalidateCache()
+	}
+}
+
+// InvalidateAll clears the in-memory Read Cache for every registered Kind so
+// subsequent reads reload cleanly from the database.
+func (f *Factory) InvalidateAll() {
+	f.tablesMu.Lock()
+	targets := make([]*tableState, 0, len(f.tables))
+	for _, ts := range f.tables {
+		if !ts.closed {
+			targets = append(targets, ts)
+		}
+	}
+	f.tablesMu.Unlock()
+
+	for _, ts := range targets {
+		ts.invalidateCache()
 	}
 }
 
@@ -429,6 +473,29 @@ func (f *Factory) NewDBStrategy(obj types.Object) (strategy.CompleteStrategy, er
 	if err != nil {
 		f.tablesMu.Unlock()
 		return nil, err
+	}
+	ts.metrics = f.opts.metrics
+	ts.db.metrics = f.opts.metrics
+	if f.opts.readCache.enabledFor(tableName, gvk.Kind) {
+		ts.cache = newReadCache(f.opts.readCache.MaxEntriesPerKind)
+	}
+	if specs := f.fieldIndexesFor(tableName, gvk.Kind); len(specs) > 0 {
+		if err := ensureFieldIndexesOnDB(ctx, f.SQLDB, tableName, ts.db.extraFieldColumns, specs); err != nil {
+			ts.stopPeerSync()
+			ts.db.closeStmts()
+			f.tablesMu.Unlock()
+			return nil, err
+		}
+	}
+	if policy, ok := f.retentionPolicyFor(tableName, gvk.Kind); ok {
+		rs, err := newRetentionState(policy, ts.db.extraFieldColumns, f.opts.compactionInterval)
+		if err != nil {
+			ts.stopPeerSync()
+			ts.db.closeStmts()
+			f.tablesMu.Unlock()
+			return nil, err
+		}
+		ts.retention = rs
 	}
 	ts.refCount = 1
 	f.tables[tableName] = ts
