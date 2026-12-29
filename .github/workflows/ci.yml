@@ -4,9 +4,18 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
@@ -18,9 +27,10 @@ concurrency:
 
 jobs:
   validate:
-    name: Validate & Lint
+    name: Validate, Lint & Bench Smoke
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -49,14 +59,37 @@ jobs:
         with:
           version: v2.12.2
 
+      - name: Enforce Gate 2 Watch latency (<1ms P99, non-race)
+        run: go test -v -run='TestGate2_' -count=1 ./pkg/bench/...
+
+      - name: Smoke-test 54-CRD benchmarks
+        run: go test -run='^$' -bench=. -benchmem -benchtime=50ms ./pkg/bench/...
+
   test-sqlite:
-    name: Test SQLite (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test SQLite (ubuntu-latest)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests with race detector
+        run: make test
+
+  test-sqlite-macos:
+    # macOS runners cost ~10x Linux; run on main pushes and manual dispatch
+    # rather than every PR push or Dependabot PR.
+    name: Test SQLite (macos-latest)
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -72,6 +105,7 @@ jobs:
 
   test-postgres:
     name: Test PostgreSQL (ubuntu-latest)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -100,23 +134,3 @@ jobs:
 
       - name: Run PostgreSQL tests with race detector
         run: make test-postgres
-
-  bench-smoke:
-    name: Benchmark & Gate 2 Smoke (54-CRD)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Enforce Gate 2 Watch latency (<1ms P99, non-race)
-        run: go test -v -run='TestGate2_' -count=1 ./pkg/bench/...
-
-      - name: Smoke-test 54-CRD benchmarks
-        run: go test -run='^$' -bench=. -benchmem -benchtime=50ms ./pkg/bench/...
